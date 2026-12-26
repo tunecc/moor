@@ -19,13 +19,14 @@ const data = vi.hoisted(() => {
     errorCode: string | null;
     errorMessage: string | null;
   } = { state: "not_required", authorizationUrl: null, errorCode: null, errorMessage: null };
-  return { snapshot };
+  const start = vi.fn(async () => "https://as.example/authorize?state=s");
+  return { snapshot, start };
 });
 
 vi.mock("@/hooks/useServerAuthorization", () => ({
   useServerAuthorization: () => ({
     authorization: data.snapshot,
-    start: async () => "https://as.example/authorize?state=s",
+    start: data.start,
   }),
 }));
 
@@ -89,9 +90,13 @@ function LocationProbe() {
 interface MountOptions {
   withDragHandle?: boolean;
   onRemove?: (id: string) => Promise<void>;
+  locale?: "en" | "zh-CN";
 }
 
-function mountCard(server: Server, { withDragHandle = false, onRemove = noop }: MountOptions = {}) {
+function mountCard(
+  server: Server,
+  { withDragHandle = false, onRemove = noop, locale = "en" }: MountOptions = {},
+) {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -100,23 +105,25 @@ function mountCard(server: Server, { withDragHandle = false, onRemove = noop }: 
       // The card's remove flow goes through react-query, so it needs a client.
       <QueryClientProvider client={new QueryClient()}>
         <MemoryRouter initialEntries={["/servers"]}>
-          <Routes>
-            <Route path="/servers" element={<LocationProbe />} />
-            <Route path="/servers/:id" element={<LocationProbe />} />
-          </Routes>
-          <ServerCard
-            server={server}
-            onStart={noop}
-            onStop={noop}
-            onRemove={onRemove}
-            dragHandle={
-              withDragHandle ? (
-                <button type="button" title={`Reorder ${server.name}`}>
-                  drag
-                </button>
-              ) : undefined
-            }
-          />
+          <LocaleContext.Provider value={locale}>
+            <Routes>
+              <Route path="/servers" element={<LocationProbe />} />
+              <Route path="/servers/:id" element={<LocationProbe />} />
+            </Routes>
+            <ServerCard
+              server={server}
+              onStart={noop}
+              onStop={noop}
+              onRemove={onRemove}
+              dragHandle={
+                withDragHandle ? (
+                  <button type="button" title={`Reorder ${server.name}`}>
+                    drag
+                  </button>
+                ) : undefined
+              }
+            />
+          </LocaleContext.Provider>
         </MemoryRouter>
       </QueryClientProvider>,
     );
@@ -127,22 +134,31 @@ function mountCard(server: Server, { withDragHandle = false, onRemove = noop }: 
       el?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
     });
   };
+  const button = (text: string) =>
+    [...container.querySelectorAll("button")].find((candidate) => candidate.textContent === text);
   mountedCards.push({ root, container });
-  return { container, root, location, click };
+  return { container, root, location, click, button };
 }
 
-function renderCard(server: Server, variant?: "full" | "compact", health?: ServerHealth) {
+function renderCard(
+  server: Server,
+  variant?: "full" | "compact",
+  health?: ServerHealth,
+  locale: "en" | "zh-CN" = "en",
+) {
   return renderToStaticMarkup(
     <QueryClientProvider client={new QueryClient()}>
       <MemoryRouter>
-        <ServerCard
-          server={server}
-          health={health}
-          variant={variant}
-          onStart={noop}
-          onStop={noop}
-          onRemove={noop}
-        />
+        <LocaleContext.Provider value={locale}>
+          <ServerCard
+            server={server}
+            health={health}
+            variant={variant}
+            onStart={noop}
+            onStop={noop}
+            onRemove={noop}
+          />
+        </LocaleContext.Provider>
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -292,6 +308,126 @@ describe("ServerCard click-to-details", () => {
     const { container, location, click } = mountCard(baseServer, { withDragHandle: true });
     click(container.querySelector('[title="Reorder My Server"]'));
     expect(location()).toBe("/servers");
+  });
+});
+
+describe("ServerCard error actions", () => {
+  // 上游把授权、日志等操作放进了错误条;它们位于可点击的卡片内,只能执行自身动作
+  it("authorizes without navigating to the detail page", async () => {
+    useSnapshot({ state: "required" });
+    data.start.mockClear();
+    const { location, button } = mountCard(server);
+    expect(button("Authorize")).toBeDefined();
+    // 授权走 react-query 的 mutation,状态更新经 setTimeout(0) 派发
+    await act(async () => {
+      button("Authorize")?.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(data.start).toHaveBeenCalledTimes(1);
+    expect(location()).toBe("/servers");
+  });
+
+  it("copies the pending authorization link without navigating", async () => {
+    useSnapshot({
+      state: "authorizing",
+      authorizationUrl: "https://as.example/authorize?state=s",
+    });
+    const { container, location, button } = mountCard(server);
+    expect(button("Copy authorization link")).toBeDefined();
+    // 复制完成后按钮会更新自身状态
+    await act(async () => {
+      button("Copy authorization link")?.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(container.textContent).toContain("Copied");
+    expect(location()).toBe("/servers");
+  });
+
+  it("opens the log without navigating, with or without an authorization error", () => {
+    useSnapshot({ state: "required" });
+    const authorization = mountCard(server);
+    expect(authorization.button("Open Logs")).toBeDefined();
+    authorization.click(authorization.button("Open Logs") ?? null);
+    expect(authorization.location()).toBe("/servers");
+
+    useSnapshot({});
+    const plain = mountCard({ ...server, errorMessage: "spawn node ENOENT" });
+    expect(plain.button("Open Logs")).toBeDefined();
+    plain.click(plain.button("Open Logs") ?? null);
+    expect(plain.location()).toBe("/servers");
+  });
+
+  it("toggles the diagnostic details without navigating", () => {
+    useSnapshot({});
+    const { container, location, click } = mountCard(server);
+    const summary = container.querySelector("summary");
+    expect(summary).not.toBeNull();
+    click(summary);
+    expect(location()).toBe("/servers");
+  });
+
+  it("still navigates when the card body is clicked in the error state", () => {
+    useSnapshot({ state: "required" });
+    const { container, location, click } = mountCard(server);
+    click(container.querySelector('[role="link"]'));
+    expect(location()).toBe("/servers/server-1");
+  });
+
+  it("still navigates through the banner's own details button after a failed authorization", async () => {
+    useSnapshot({ state: "required" });
+    data.start.mockRejectedValueOnce(new Error("Dynamic client registration was rejected"));
+    const { container, location, click, button } = mountCard(server);
+    await act(async () => {
+      button("Authorize")?.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(container.textContent).toContain("Dynamic client registration was rejected");
+    click(button("Server details") ?? null);
+    expect(location()).toBe("/servers/server-1");
+  });
+});
+
+describe("ServerCard locale", () => {
+  const labels = (container: HTMLElement) =>
+    [...container.querySelectorAll("button")].map((candidate) => candidate.textContent?.trim());
+
+  it("labels the running card in the interface language", () => {
+    const markup = renderCard(baseServer, "full", healthy, "zh-CN");
+    expect(markup).toContain("运行中");
+    expect(markup).toContain('title="停止服务器"');
+    expect(markup).toContain('aria-label="移除 My Server"');
+    expect(markup).toContain('aria-label="打开 My Server 的详情"');
+    expect(markup).not.toContain("Stop server");
+  });
+
+  it("asks for removal confirmation in the interface language", () => {
+    const { container, click } = mountCard(baseServer, { locale: "zh-CN" });
+    click(container.querySelector('[title="移除服务器"]'));
+    expect(container.textContent).toContain("移除“My Server”？此操作无法撤销。");
+    expect(labels(container)).toContain("取消");
+    expect(labels(container)).toContain("移除");
+  });
+
+  it("offers authorization in the interface language", () => {
+    useSnapshot({ state: "required" });
+    const markup = renderCard(server, "full", undefined, "zh-CN");
+    expect(markup).toContain("需要授权");
+    expect(markup).toContain(">授权<");
+    expect(markup).toContain("打开日志");
+    expect(markup).toContain("诊断详情");
+    expect(markup).not.toContain(">Authorize<");
+  });
+
+  it("hides the authorization entry when the server is no longer in an error state", () => {
+    useSnapshot({ state: "required" });
+    const markup = renderCard({ ...server, status: "stopped", errorMessage: undefined }, "full");
+    expect(markup).not.toContain(">Authorize<");
   });
 });
 

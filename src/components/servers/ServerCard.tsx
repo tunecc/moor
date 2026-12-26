@@ -483,7 +483,12 @@ export function ServerCard({
               onConfirm={() => void handleRemove()}
             />
           )}
-          {isError && server.errorMessage && <ServerCardError server={server} />}
+          {isError && server.errorMessage && (
+            // 错误条里的操作(授权、复制授权链接、打开日志、诊断详情)只执行自身动作,不触发整卡跳转
+            <div onClick={(e) => e.stopPropagation()}>
+              <ServerCardError server={server} />
+            </div>
+          )}
         </div>
       </CardContent>
     </Card>

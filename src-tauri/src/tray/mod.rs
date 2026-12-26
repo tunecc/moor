@@ -262,11 +262,14 @@ fn should_refresh_for_event(event: &Evt) -> bool {
         Evt::ServerTools { .. } => true,
         Evt::ProfileActivated { .. } => true,
         Evt::SettingsChanged { .. } => true,
-        // Health results, authorization state and tool-governance edits leave
-        // status, profile and counts untouched, so they skip the rebuild.
+        // Governance edits (pins, tool groups, per-profile server switches) emit
+        // only `ToolsChanged`, and a composed profile lists exactly the servers
+        // those edits touch — so the tray has to rebuild for them.
+        Evt::ToolsChanged { .. } => true,
+        // Health results and authorization state leave status, profile and
+        // counts untouched, so they skip the rebuild.
         Evt::ServerHealth { .. } => false,
         Evt::ServerAuthorization { .. } => false,
-        Evt::ToolsChanged { .. } => false,
     }
 }
 
@@ -307,6 +310,11 @@ mod tests {
         assert!(should_refresh_for_event(&Evt::SettingsChanged {
             settings: serde_json::json!({}),
         }));
+        // Governance edits only emit `ToolsChanged`, yet they change which
+        // servers a composed profile lists.
+        assert!(should_refresh_for_event(&Evt::ToolsChanged {
+            reason: "governance".into(),
+        }));
     }
 
     #[test]
@@ -329,9 +337,6 @@ mod tests {
                 scopes: vec![],
                 authorization_url: None,
             },
-        }));
-        assert!(!should_refresh_for_event(&Evt::ToolsChanged {
-            reason: "governance".into(),
         }));
     }
 }

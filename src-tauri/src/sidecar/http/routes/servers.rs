@@ -8,7 +8,7 @@ use crate::sidecar::services::server_service::{
 use axum::{
     extract::{Path, Query, State},
     response::Json,
-    routing::{get, post, put},
+    routing::{get, patch, post, put},
     Router,
 };
 use serde::Deserialize;
@@ -23,6 +23,75 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/servers/{id}/start", post(start))
         .route("/api/servers/{id}/stop", post(stop))
         .route("/api/servers/{id}/tools", get(tools))
+        .route("/api/servers/{id}/tools/refresh", post(refresh_tools))
+        .route(
+            "/api/servers/{id}/tools/{toolName}/risk",
+            patch(set_tool_risk),
+        )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RiskBody {
+    risk_level: String,
+}
+
+/// 对运行中的 Server 重新发现工具，不重启进程。
+async fn refresh_tools(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let count = state
+        .server_manager
+        .refresh_server_tools(&id)
+        .await
+        .map_err(|error| {
+            use crate::sidecar::services::server_manager::ToolRefreshError;
+            match error {
+                ToolRefreshError::NotFound => AppError::not_found("Server not found"),
+                ToolRefreshError::NotRunning => {
+                    AppError::conflict("SERVER_NOT_RUNNING", "Server is not running")
+                }
+                ToolRefreshError::Changed => AppError::conflict(
+                    "SERVER_CHANGED",
+                    "Server changed while refreshing tools. Refresh again.",
+                ),
+                ToolRefreshError::Upstream(message) => AppError::upstream(
+                    "TOOL_DISCOVERY_FAILED",
+                    message,
+                    "Failed to refresh tools from the server.",
+                ),
+                ToolRefreshError::Storage(message) => {
+                    AppError::internal_public(message, "Failed to save discovered tools.")
+                }
+            }
+        })?;
+    Ok(Json(serde_json::json!({ "tools": count })))
+}
+
+/// 用户手动纠正风险等级。启发式一定会误判，这个入口是纠错通道。
+async fn set_tool_risk(
+    State(state): State<Arc<AppState>>,
+    Path((server_id, tool_name)): Path<(String, String)>,
+    axum::Json(body): axum::Json<RiskBody>,
+) -> Result<Json<Value>, AppError> {
+    let level = crate::sidecar::services::tool_risk::RiskLevel::from_db(&body.risk_level);
+    if level == crate::sidecar::services::tool_risk::RiskLevel::Unknown
+        && body.risk_level != "unknown"
+    {
+        return Err(AppError::validation(
+            "riskLevel must be safe, write, destructive or unknown",
+        ));
+    }
+    crate::sidecar::db::tool_discovery_repo::ToolDiscoveryRepository::new(&state.db)
+        .set_tool_risk(&server_id, &tool_name, level)
+        .map_err(AppError::not_found)?;
+    state
+        .event_bus
+        .emit(crate::sidecar::services::event_bus::Evt::ToolsChanged {
+            reason: "risk".into(),
+        });
+    Ok(Json(serde_json::json!({ "success": true })))
 }
 
 async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<Server>>, AppError> {
@@ -146,7 +215,10 @@ async fn start(
         .start_server(&id)
         .await
         .map_err(|err| {
-            AppError::internal_public(err.clone(), public_server_start_error_message(&err))
+            AppError::internal_public(
+                err.diagnostic_message(),
+                public_server_start_error_message(&err),
+            )
         })?;
     Ok(Json(serde_json::json!({ "status": "started" })))
 }

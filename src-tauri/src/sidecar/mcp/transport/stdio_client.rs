@@ -2,7 +2,9 @@ use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 #[cfg(all(target_os = "macos", not(test)))]
 use std::process::{Command as StdCommand, Stdio as StdStdio};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(all(target_os = "macos", not(test)))]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(all(target_os = "macos", not(test)))]
 use std::time::Instant;
@@ -11,15 +13,28 @@ use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 
 use super::format_timeout_duration;
+use super::request_error::{parse_response, RequestError};
+use crate::sidecar::services::server_log::{redact_sensitive_stderr_values, DiagnosticAttempt};
 
 type PendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>;
 type StderrLines = Arc<Mutex<VecDeque<String>>>;
+
+// 超时、写入失败及任务取消都必须释放挂起请求。
+struct PendingRequest {
+    pending: PendingMap,
+    id: i64,
+}
+
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap().remove(&self.id);
+    }
+}
 
 #[cfg(any(windows, test))]
 const WINDOWS_CREATE_NO_WINDOW: u32 = 0x08000000;
 const STDERR_SUMMARY_MAX_LINES: usize = 3;
 const STDERR_SUMMARY_MAX_CHARS: usize = 240;
-const STDERR_REDACTED: &str = "[REDACTED]";
 #[cfg(all(target_os = "macos", not(test)))]
 const LOGIN_SHELL_PATH_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -41,6 +56,7 @@ impl StdioClientTransport {
         cwd: Option<&str>,
         env: HashMap<String, String>,
         request_timeout: Duration,
+        diagnostics: DiagnosticAttempt,
     ) -> Result<Self, String> {
         let mut cmd = Command::new(command);
         cmd.args(args)
@@ -103,7 +119,6 @@ impl StdioClientTransport {
             let _ = alive_tx.send(false);
         });
 
-        // stderr reader task
         let stderr_lines_clone = stderr_lines.clone();
         tokio::spawn(async move {
             let reader = BufReader::new(stderr);
@@ -113,7 +128,7 @@ impl StdioClientTransport {
                     let mut stderr_lines = stderr_lines_clone.lock().unwrap();
                     record_stderr_line(&mut stderr_lines, &line);
                 }
-                tracing::warn!(target: "mcp::stdio::stderr", "{}", line);
+                diagnostics.stderr(&line);
             }
         });
 
@@ -136,7 +151,21 @@ impl StdioClientTransport {
         }
     }
 
-    pub async fn send_request(&self, method: &str, params: Option<Value>) -> Result<Value, String> {
+    pub async fn send_request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, RequestError> {
+        self.send_request_with_timeout(method, params, self.request_timeout)
+            .await
+    }
+
+    pub async fn send_request_with_timeout(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, RequestError> {
         let id = {
             let mut next = self.next_id.lock().unwrap();
             let id = *next;
@@ -144,54 +173,52 @@ impl StdioClientTransport {
             id
         };
 
-        let request = serde_json::json!({
+        let mut request = serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
-            "params": params.unwrap_or(Value::Null),
         });
+        if let Some(params) = params {
+            request["params"] = params;
+        }
 
         let (tx, rx) = oneshot::channel();
         {
             let mut map = self.pending.lock().unwrap();
             map.insert(id, tx);
         }
+        let _pending = PendingRequest {
+            pending: self.pending.clone(),
+            id,
+        };
 
-        let msg = format!("{}\n", serde_json::to_string(&request).unwrap_or_default());
-        {
-            let mut stdin_opt = self.stdin_handle.lock().await;
-            let stdin = stdin_opt.as_mut().ok_or("stdin closed")?;
-            stdin
-                .write_all(msg.as_bytes())
-                .await
-                .map_err(|e| format!("stdin write failed: {e}"))?;
-            stdin
-                .flush()
-                .await
-                .map_err(|e| format!("stdin flush failed: {e}"))?;
-        }
+        tokio::time::timeout(timeout, async {
+            let msg = format!("{}\n", serde_json::to_string(&request).unwrap_or_default());
+            {
+                let mut stdin_opt = self.stdin_handle.lock().await;
+                let stdin = stdin_opt.as_mut().ok_or("stdin closed")?;
+                stdin
+                    .write_all(msg.as_bytes())
+                    .await
+                    .map_err(|e| format!("stdin write failed: {e}"))?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|e| format!("stdin flush failed: {e}"))?;
+            }
 
-        match tokio::time::timeout(self.request_timeout, rx).await {
-            Ok(Ok(response)) => {
-                if let Some(error) = response.get("error") {
-                    let msg = error
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Unknown error");
-                    return Err(msg.to_string());
-                }
-                Ok(response.get("result").cloned().unwrap_or(Value::Null))
-            }
-            Ok(Err(_)) => Err("response channel closed".into()),
-            Err(_) => {
-                let mut map = self.pending.lock().unwrap();
-                map.remove(&id);
-                Err(format!(
-                    "request timed out after {}",
-                    format_timeout_duration(self.request_timeout)
-                ))
-            }
-        }
+            let response = rx
+                .await
+                .map_err(|_| RequestError::from("response channel closed"))?;
+            parse_response(&response)
+        })
+        .await
+        .map_err(|_| {
+            RequestError::timeout(format!(
+                "request timed out after {}",
+                format_timeout_duration(timeout)
+            ))
+        })?
     }
 
     pub async fn send_notification(
@@ -293,36 +320,6 @@ fn stderr_summary(lines: &VecDeque<String>) -> Option<String> {
     (!lines.is_empty()).then(|| lines.iter().cloned().collect::<Vec<_>>().join(" | "))
 }
 
-fn redact_sensitive_stderr_values(line: &str) -> String {
-    let redacted = sensitive_stderr_key_regex()
-        .replace_all(line, |caps: &regex_lite::Captures<'_>| {
-            format!("{}{}{}", &caps[1], &caps[2], STDERR_REDACTED)
-        });
-    authorization_stderr_regex()
-        .replace_all(&redacted, |caps: &regex_lite::Captures<'_>| {
-            format!("{}{}{}", &caps[1], &caps[2], STDERR_REDACTED)
-        })
-        .to_string()
-}
-
-fn sensitive_stderr_key_regex() -> &'static regex_lite::Regex {
-    static REGEX: OnceLock<regex_lite::Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        regex_lite::Regex::new(
-            r"(?i)\b([A-Za-z0-9_-]*(?:token|password|secret|api[_-]?(?:key|token)|cookie)[A-Za-z0-9_-]*)\b(\s*[:=]\s*)([^\s,;]+)",
-        )
-        .expect("sensitive stderr key regex should compile")
-    })
-}
-
-fn authorization_stderr_regex() -> &'static regex_lite::Regex {
-    static REGEX: OnceLock<regex_lite::Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        regex_lite::Regex::new(r"(?i)\b(authorization)\b(\s*[:=]\s*)([^,;]+)")
-            .expect("authorization stderr regex should compile")
-    })
-}
-
 /// Build the environment for stdio MCP server processes.
 pub fn build_stdio_environment(
     parent_env: &HashMap<String, String>,
@@ -411,6 +408,10 @@ fn build_stdio_environment_with_login_shell_path(
         .collect();
 
     let separator = if is_windows { ";" } else { ":" };
+    // Windows 环境键不区分大小写，重复别名会覆盖已经合并的路径。
+    if is_windows {
+        env.retain(|key, _| !key.eq_ignore_ascii_case("PATH"));
+    }
     env.insert("PATH".to_string(), unique.join(separator));
     env
 }
@@ -614,6 +615,42 @@ fn is_executable(path: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn probe_timeout_cleans_pending_without_changing_tool_timeout() {
+        let diagnostics = crate::sidecar::services::server_log::ServerDiagnostics::default()
+            .begin_attempt("timeout", "node");
+        let mut transport = StdioClientTransport::spawn(
+            "node",
+            &[
+                "-e".into(),
+                "process.stdin.resume(); setInterval(() => {}, 1000)".into(),
+            ],
+            None,
+            std::env::vars().collect(),
+            Duration::from_secs(30),
+            diagnostics,
+        )
+        .await
+        .expect("spawn test process");
+        let error = transport
+            .send_request_with_timeout("ping", None, Duration::from_millis(20))
+            .await
+            .expect_err("ping should time out");
+        assert!(error.message.contains("timed out"));
+        assert!(transport.pending.lock().unwrap().is_empty());
+        assert_eq!(transport.request_timeout, Duration::from_secs(30));
+        {
+            let stdin = transport.stdin_handle.clone();
+            let _guard = stdin.lock().await;
+            let request =
+                transport.send_request_with_timeout("ping", None, Duration::from_secs(30));
+            tokio::pin!(request);
+            tokio::select! { _ = &mut request => panic!("request unexpectedly completed"), _ = tokio::time::sleep(Duration::from_millis(10)) => {} }
+        }
+        assert!(transport.pending.lock().unwrap().is_empty());
+        transport.close().await.expect("close test process");
+    }
+
     #[test]
     fn windows_path_lookup_accepts_path_alias() {
         let env = HashMap::from([("Path".to_string(), r"C:\Tools".to_string())]);
@@ -688,12 +725,57 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn stderr_summary_redacts_url_userinfo() {
+        let mut lines = VecDeque::new();
+
+        record_stderr_line(
+            &mut lines,
+            "connect https://user:pass@example.com/db then postgres://key@host:5432",
+        );
+
+        assert_eq!(
+            stderr_summary(&lines).as_deref(),
+            Some("connect https://[REDACTED]@example.com/db then postgres://[REDACTED]@host:5432")
+        );
+    }
+
+    #[test]
+    fn stderr_summary_leaves_urls_without_userinfo_untouched() {
+        let mut lines = VecDeque::new();
+
+        record_stderr_line(&mut lines, "GET https://example.com/health 200");
+
+        assert_eq!(
+            stderr_summary(&lines).as_deref(),
+            Some("GET https://example.com/health 200")
+        );
+    }
 }
 
 #[cfg(test)]
 mod stdio_env_tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_aliases_cannot_override_the_merged_path() {
+        let parent = HashMap::from([("Path".to_string(), r"C:\Parent".to_string())]);
+        let server = HashMap::from([("pAtH".to_string(), r"C:\Server".to_string())]);
+        let env = build_stdio_environment(&parent, Some(&server));
+        assert_eq!(
+            env.keys()
+                .filter(|key| key.eq_ignore_ascii_case("PATH"))
+                .count(),
+            1
+        );
+        assert!(env
+            .get("PATH")
+            .unwrap()
+            .starts_with(r"C:\Server;C:\Parent;"));
+    }
 
     #[cfg(unix)]
     #[test]

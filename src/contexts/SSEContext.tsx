@@ -1,6 +1,12 @@
 import { createContext, useContext, useEffect, useRef, useCallback, type ReactNode } from "react";
 import { getApiRuntime, buildApiUrl, buildApiHeaders, resetRuntime } from "@/lib/api/runtime";
-import type { MoorEvent, MoorEventData, MoorEventType, ServerStatus } from "@moor/types";
+import type {
+  AuthorizationState,
+  MoorEvent,
+  MoorEventData,
+  MoorEventType,
+  ServerStatus,
+} from "@moor/types";
 
 interface SSEContextValue {
   subscribe: <T extends MoorEventType>(
@@ -13,6 +19,13 @@ const SSEContext = createContext<SSEContextValue | null>(null);
 
 type WarnFn = (message: string) => void;
 const serverStatuses = new Set<ServerStatus>(["stopped", "starting", "running", "error"]);
+const authorizationStates = new Set<AuthorizationState>([
+  "not_required",
+  "required",
+  "authorizing",
+  "authorized",
+  "error",
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -39,18 +52,31 @@ function isServerToolsEvent(data: unknown): data is MoorEventData<"server:tools"
   return isRecord(data) && typeof data.serverId === "string";
 }
 
+function isServerAuthorizationEvent(data: unknown): data is MoorEventData<"server:authorization"> {
+  return (
+    isRecord(data) &&
+    typeof data.serverId === "string" &&
+    authorizationStates.has(data.state as AuthorizationState) &&
+    (data.canRevoke === undefined || typeof data.canRevoke === "boolean") &&
+    Array.isArray(data.scopes) &&
+    data.scopes.every((scope) => typeof scope === "string") &&
+    (data.errorCode === undefined ||
+      data.errorCode === null ||
+      typeof data.errorCode === "string") &&
+    (data.errorMessage === undefined ||
+      data.errorMessage === null ||
+      typeof data.errorMessage === "string")
+  );
+}
+
 function isProfileActivatedEvent(data: unknown): data is MoorEventData<"profile:activated"> {
   return isRecord(data) && typeof data.profileId === "string";
 }
 
+// 只钉顶层 envelope：新增 settings 组无需改这里；组成员的形状由消费侧
+// 走 GET 的类型化响应保证（见 useSettings 的 invalidate 策略）。
 function isSettingsChangedEvent(data: unknown): data is MoorEventData<"settings:changed"> {
-  return (
-    isRecord(data) &&
-    typeof data.version === "number" &&
-    isRecord(data.general) &&
-    isRecord(data.appearance) &&
-    isRecord(data.advanced)
-  );
+  return isRecord(data) && typeof data.version === "number";
 }
 
 export function parseMoorSSEEvent(
@@ -63,10 +89,27 @@ export function parseMoorSSEEvent(
   switch (event) {
     case "server:status":
       return isServerStatusEvent(data) ? { type: event, data } : invalidEvent(event, warn);
+    case "server:health":
+      return isRecord(data) &&
+        typeof data.serverId === "string" &&
+        ["unknown", "healthy", "unhealthy", "unsupported"].includes(String(data.status)) &&
+        (data.checkedAt === null || typeof data.checkedAt === "string") &&
+        typeof data.consecutiveFailures === "number" &&
+        Number.isInteger(data.consecutiveFailures) &&
+        data.consecutiveFailures >= 0 &&
+        (data.errorMessage === null || typeof data.errorMessage === "string")
+        ? { type: event, data: data as unknown as MoorEventData<"server:health"> }
+        : invalidEvent(event, warn);
     case "server:tools":
       return isServerToolsEvent(data) ? { type: event, data } : invalidEvent(event, warn);
+    case "server:authorization":
+      return isServerAuthorizationEvent(data) ? { type: event, data } : invalidEvent(event, warn);
     case "profile:activated":
       return isProfileActivatedEvent(data) ? { type: event, data } : invalidEvent(event, warn);
+    case "tools:changed":
+      return isRecord(data) && typeof data.reason === "string"
+        ? { type: event, data: { reason: data.reason } }
+        : invalidEvent(event, warn);
     case "settings:changed":
       return isSettingsChangedEvent(data) ? { type: event, data } : invalidEvent(event, warn);
     default:

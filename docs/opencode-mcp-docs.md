@@ -1,7 +1,8 @@
 # OpenCode MCP Servers
 
 > Source: https://opencode.ai/docs/mcp-servers/
-> Accessed: 2026-04-30
+> Checked: 2026-10-08
+> Applicable version: Current official documentation; version-specific requirements are noted below.
 >
 > Note: This document is an external documentation mirror/reference. Copyright belongs to the original site; content may be outdated, please refer to the official link. Follow the original site's license when citing or redistributing.
 
@@ -103,6 +104,7 @@ use the mcp_everything tool to add the number 3 and 4
 | `type`        | String  | Yes      | Must be `"local"`                                                             |
 | `command`     | Array   | Yes      | Command and arguments to start the MCP server                                 |
 | `environment` | Object  |          | Environment variables set at runtime                                          |
+| `cwd`         | String  |          | Working directory for the server; relative paths resolve from the workspace   |
 | `enabled`     | Boolean |          | Whether to enable the MCP server on startup                                   |
 | `timeout`     | Number  |          | Timeout for fetching tools from the MCP server (ms), default 5000 (5 seconds) |
 
@@ -427,3 +429,9 @@ Or add to AGENTS.md:
 ```markdown
 If you are unsure how to do something, use `gh_grep` to search code examples from GitHub.
 ```
+
+## Configuration locations and precedence
+
+Additional source: https://opencode.ai/docs/config/
+
+User files are `~/.config/opencode/opencode.json` or `.jsonc`; project files are `opencode.json` or `.jsonc`. `OPENCODE_CONFIG` loads between user and project configuration. Overlapping keys are overridden while unrelated keys remain merged. Managed/MDM settings have higher precedence. Moor scans default user locations only; paste project or custom-path files manually.

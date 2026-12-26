@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { ArrowDown, ArrowUp, GripVertical, Plus, Pencil, Trash2, X } from "lucide-react";
 import { cn, getErrorMessage } from "@/lib/utils";
+import { useTranslation } from "@/contexts/LocaleContext";
 import { UNGROUPED_ID } from "@/hooks/useServerGroups";
 import type { Server, ServerGroup } from "@moor/types";
 
@@ -82,7 +83,12 @@ function GroupBucket({
   onDelete?: () => void;
   children: React.ReactNode;
 }) {
+  const { t } = useTranslation();
   const { setNodeRef, isOver } = useDroppable({ id: droppableId });
+  const moveUpLabel = t("Move {name} up", { name });
+  const moveDownLabel = t("Move {name} down", { name });
+  const renameLabel = t("Rename {name}", { name });
+  const deleteLabel = t("Delete {name}", { name });
   return (
     <div
       ref={setNodeRef}
@@ -105,8 +111,8 @@ function GroupBucket({
               className="h-9 w-9"
               disabled={!canMoveUp}
               onClick={onMoveUp}
-              aria-label={`Move ${name} up`}
-              title={`Move ${name} up`}
+              aria-label={moveUpLabel}
+              title={moveUpLabel}
             >
               <ArrowUp className="h-[18px] w-[18px]" />
             </Button>
@@ -116,8 +122,8 @@ function GroupBucket({
               className="h-9 w-9"
               disabled={!canMoveDown}
               onClick={onMoveDown}
-              aria-label={`Move ${name} down`}
-              title={`Move ${name} down`}
+              aria-label={moveDownLabel}
+              title={moveDownLabel}
             >
               <ArrowDown className="h-[18px] w-[18px]" />
             </Button>
@@ -126,8 +132,8 @@ function GroupBucket({
               size="icon"
               className="h-9 w-9"
               onClick={onRename}
-              aria-label={`Rename ${name}`}
-              title={`Rename ${name}`}
+              aria-label={renameLabel}
+              title={renameLabel}
             >
               <Pencil className="h-[18px] w-[18px]" />
             </Button>
@@ -136,8 +142,8 @@ function GroupBucket({
               size="icon"
               className="h-9 w-9 text-[var(--fg-45)] hover:text-error-warm hover:bg-error-warm/10"
               onClick={onDelete}
-              aria-label={`Delete ${name}`}
-              title={`Delete ${name}`}
+              aria-label={deleteLabel}
+              title={deleteLabel}
             >
               <Trash2 className="h-[18px] w-[18px]" />
             </Button>
@@ -147,7 +153,7 @@ function GroupBucket({
       <div className="px-2 pb-2 max-h-64 overflow-auto">
         {count === 0 ? (
           <p className="px-1 py-2 font-body text-xs text-[var(--fg-35)]">
-            {isUngrouped ? "No ungrouped servers." : "Empty — drag a server here."}
+            {isUngrouped ? t("No ungrouped servers.") : t("Empty — drag a server here.")}
           </p>
         ) : (
           children
@@ -168,6 +174,7 @@ export function ServerGroupsManager({
   onReorderGroups,
   onAssignGroup,
 }: ServerGroupsManagerProps) {
+  const { t, text } = useTranslation();
   const [createValue, setCreateValue] = useState("");
   const [createBusy, setCreateBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -228,19 +235,21 @@ export function ServerGroupsManager({
       <AlertDialogContent className="max-w-4xl">
         <AlertDialogHeader>
           <div className="flex items-center justify-between">
-            <AlertDialogTitle>Manage Groups</AlertDialogTitle>
+            <AlertDialogTitle>{t("Manage Groups")}</AlertDialogTitle>
             <Button
               variant="ghost"
               size="icon"
               className="h-9 w-9"
               onClick={() => onOpenChange(false)}
-              aria-label="Close"
+              aria-label={t("Close")}
             >
               <X className="h-5 w-5" />
             </Button>
           </div>
           <AlertDialogDescription>
-            Create, rename, reorder, or delete groups. Drag a server between groups to move it.
+            {t(
+              "Create, rename, reorder, or delete groups. Drag a server between groups to move it.",
+            )}
           </AlertDialogDescription>
         </AlertDialogHeader>
 
@@ -250,9 +259,9 @@ export function ServerGroupsManager({
             <Input
               value={createValue}
               onChange={(e) => setCreateValue(e.target.value)}
-              placeholder="New group name"
+              placeholder={t("New group name")}
               className="h-9"
-              aria-label="New group name"
+              aria-label={t("New group name")}
               onKeyDown={(e) => {
                 if (e.key === "Enter") void handleCreate();
               }}
@@ -262,11 +271,11 @@ export function ServerGroupsManager({
               onClick={() => void handleCreate()}
               disabled={createBusy || !createValue.trim()}
             >
-              <Plus className="h-4 w-4 mr-1" /> Add
+              <Plus className="h-4 w-4 mr-1" /> {t("Add")}
             </Button>
           </div>
 
-          {error && <p className="font-body text-xs text-error-warm">{error}</p>}
+          {error && <p className="font-body text-xs text-error-warm">{text(error)}</p>}
 
           <DndContext
             sensors={sensors}
@@ -275,7 +284,7 @@ export function ServerGroupsManager({
           >
             {groups.length === 0 ? (
               <p className="py-4 text-center font-body text-sm text-[var(--fg-40)]">
-                No groups yet. Create one above to organize your servers.
+                {t("No groups yet. Create one above to organize your servers.")}
               </p>
             ) : (
               <div className="space-y-2">
@@ -312,7 +321,7 @@ export function ServerGroupsManager({
             {/* Ungrouped 落点 */}
             <GroupBucket
               droppableId={`group:${UNGROUPED_ID}`}
-              name="Ungrouped"
+              name={t("Ungrouped")}
               count={byGroup.get(UNGROUPED_ID)?.length ?? 0}
               isUngrouped
             >
@@ -331,7 +340,7 @@ export function ServerGroupsManager({
         </div>
 
         <AlertDialogFooter>
-          <AlertDialogAction onClick={() => onOpenChange(false)}>Done</AlertDialogAction>
+          <AlertDialogAction onClick={() => onOpenChange(false)}>{t("Done")}</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
@@ -377,6 +386,7 @@ function ManagerGroupRow({
   onRename,
   onDelete,
 }: ManagerGroupRowProps) {
+  const { t } = useTranslation();
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameValue, setRenameValue] = useState(group.name);
   const [renameBusy, setRenameBusy] = useState(false);
@@ -441,9 +451,9 @@ function ManagerGroupRow({
       <AlertDialog open={renameOpen} onOpenChange={setRenameOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Rename group</AlertDialogTitle>
+            <AlertDialogTitle>{t("Rename group")}</AlertDialogTitle>
             <AlertDialogDescription>
-              Enter a new name for &ldquo;{group.name}&rdquo;.
+              {t("Enter a new name for “{name}”.", { name: group.name })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <Input
@@ -453,10 +463,10 @@ function ManagerGroupRow({
             onKeyDown={(e) => {
               if (e.key === "Enter") void confirmRename();
             }}
-            aria-label="Group name"
+            aria-label={t("Group name")}
           />
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={renameBusy}>Cancel</AlertDialogCancel>
+            <AlertDialogCancel disabled={renameBusy}>{t("Cancel")}</AlertDialogCancel>
             <AlertDialogAction
               disabled={renameBusy || !renameValue.trim()}
               onClick={(e) => {
@@ -464,7 +474,7 @@ function ManagerGroupRow({
                 void confirmRename();
               }}
             >
-              {renameBusy ? "Saving..." : "Save"}
+              {renameBusy ? t("Saving...") : t("Save")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -474,15 +484,21 @@ function ManagerGroupRow({
       <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete group</AlertDialogTitle>
+            <AlertDialogTitle>{t("Delete group")}</AlertDialogTitle>
             <AlertDialogDescription>
-              Delete &ldquo;{group.name}&rdquo;? Its {servers.length} server
-              {servers.length === 1 ? "" : "s"} will move to Ungrouped. The servers themselves are
-              not deleted.
+              {servers.length === 1
+                ? t(
+                    "Delete “{name}”? Its {count} server will move to Ungrouped. The servers themselves are not deleted.",
+                    { name: group.name, count: servers.length },
+                  )
+                : t(
+                    "Delete “{name}”? Its {count} servers will move to Ungrouped. The servers themselves are not deleted.",
+                    { name: group.name, count: servers.length },
+                  )}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleteBusy}>Cancel</AlertDialogCancel>
+            <AlertDialogCancel disabled={deleteBusy}>{t("Cancel")}</AlertDialogCancel>
             <AlertDialogAction
               disabled={deleteBusy}
               className="bg-error-warm text-surface-200 hover:bg-error-warm/90"
@@ -491,7 +507,7 @@ function ManagerGroupRow({
                 void confirmDelete();
               }}
             >
-              {deleteBusy ? "Deleting..." : "Delete"}
+              {deleteBusy ? t("Deleting...") : t("Delete")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

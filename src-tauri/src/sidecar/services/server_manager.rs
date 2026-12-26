@@ -1,59 +1,34 @@
+// Server Runtime 聚合根:registry + 启停状态机 + 会话监护 + 工具调用与审计。
+// 域内自包含块分域:status(状态类型)/ session(连接 seam)/ errors(脱敏)。
+mod errors;
+mod health;
+mod session;
+mod status;
+
+use errors::format_timeout_ms;
+pub use errors::public_server_start_error_message;
+pub use health::{HealthCheckError, HealthState, ServerHealthSnapshot};
+use session::StdioHttpConnector;
+pub use session::{McpConnector, McpSession};
+use status::ServerStatus;
+
 use crate::sidecar::db::profile_repo::ProfileRepository;
 use crate::sidecar::db::server_repo::{Server, ServerRepository};
 use crate::sidecar::db::tool_discovery_repo::{ToolDiscoveryRepository, ToolInsert};
 use crate::sidecar::db::Database;
-use crate::sidecar::mcp::transport::mcp_client::{
-    HttpConnectConfig, McpClient, StdioConnectConfig,
-};
-use crate::sidecar::mcp::transport::stdio_client::{
-    build_stdio_environment, find_executable_on_path,
-};
+use crate::sidecar::mcp::transport::request_error::{RequestError, RequestErrorKind};
+use crate::sidecar::services::audit_recorder::{AuditRecorder, ToolCallRecord, ToolCallVia};
 use crate::sidecar::services::event_bus::{EventBus, Evt};
+use crate::sidecar::services::server_authorization::ServerAuthorization;
+use crate::sidecar::services::server_log::{DiagnosticAttempt, ServerDiagnostics};
 use crate::sidecar::services::settings;
-use crate::sidecar::services::tool_catalog::{ToolCatalogService, ToolDetail};
+use crate::sidecar::services::tool_catalog::{ToolCatalogService, ToolDetail, ToolExposure};
+use crate::sidecar::services::tool_visibility::ToolAccess;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-
-/// 运行时 MCP 会话接口。连接建立后,ServerManager 通过它列工具、调工具、断开、
-/// 读存活信号。真实适配器是 McpClient;测试里用假适配器实现它。
-/// async 方法手写 BoxFuture,让 trait 可作 `dyn McpSession` 用。
-pub trait McpSession: Send {
-    #[allow(dead_code)]
-    fn list_tools(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<ToolInsert>, String>> + Send + '_>>;
-    fn call_tool<'a>(
-        &'a self,
-        tool_name: &'a str,
-        args: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
-    fn disconnect(&mut self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
-    fn set_request_timeout_ms(&mut self, request_timeout_ms: u32);
-    fn alive_receiver(&self) -> Option<tokio::sync::watch::Receiver<bool>>;
-}
-
-/// 连接工厂返回的会话盒。类型别名消除 clippy::type_complexity 警告,
-/// 也让 connect 签名更可读。
-pub type BoxedConnectFuture<'a> = Pin<
-    Box<dyn Future<Output = Result<(Vec<ToolInsert>, Box<dyn McpSession>), String>> + Send + 'a>,
->;
-
-/// 连接工厂接口。把"怎么从存储配置建立会话"藏到接缝背后。
-/// 真实适配器按 connection_type 分派到 stdio/http 连接并构造 McpClient;
-/// 测试可注入假工厂,返回预设的 (tools, 假会话),让 start_server 的 token
-/// 竞争、接受/拒绝、death watcher 在没有真实子进程的情况下可测。
-pub trait McpConnector: Send + Sync {
-    fn connect<'a>(
-        &'a self,
-        config: &'a StoredServerConfig,
-        timeouts: ServerTimeouts,
-    ) -> BoxedConnectFuture<'a>;
-}
 
 #[derive(Clone)]
 struct ServerSlot {
@@ -64,25 +39,7 @@ struct ServerSlot {
     start_deadline: Option<Instant>,
     start_timeout_ms: Option<u32>,
     session: Option<Arc<Mutex<Box<dyn McpSession>>>>,
-}
-
-#[derive(Debug, Clone)]
-enum ServerStatus {
-    Stopped,
-    Starting,
-    Running,
-    Error(String),
-}
-
-impl ServerStatus {
-    fn as_str(&self) -> &str {
-        match self {
-            ServerStatus::Stopped => "stopped",
-            ServerStatus::Starting => "starting",
-            ServerStatus::Running => "running",
-            ServerStatus::Error(_) => "error",
-        }
-    }
+    health: HealthState,
 }
 
 #[derive(Debug, Clone)]
@@ -90,11 +47,92 @@ pub struct ManagedServer {
     pub status: String,
 }
 
+#[derive(Debug)]
+pub enum ToolRefreshError {
+    NotFound,
+    NotRunning,
+    Changed,
+    Upstream(String),
+    Storage(String),
+}
+
+impl std::fmt::Display for ToolRefreshError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => formatter.write_str("Server not found"),
+            Self::NotRunning => formatter.write_str("Server is not running"),
+            Self::Changed => {
+                formatter.write_str("Server changed while refreshing tools. Refresh again.")
+            }
+            Self::Upstream(error) => write!(formatter, "Tool discovery failed: {error}"),
+            Self::Storage(error) => write!(formatter, "Failed to save discovered tools: {error}"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ToolCallError {
+    /// 会话绑定的 Profile 已不存在。
+    ProfileNotFound(String),
+    /// 工具不存在，或在 Profile 的禁用清单里。
+    InvalidTool(String),
+    /// 风险策略拒绝：调用方需要把等级与建议透给 Agent。
+    PolicyDenied { risk_level: String, hint: String },
+    /// 所属 Server 已启用但当前不可调用。
+    ServerUnavailable(String),
+    /// 下游请求超时。
+    Timeout(String),
+    /// 下游返回了带 code 的 JSON-RPC 错误，原样透传。
+    Downstream {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
+    /// 其他执行失败。
+    Execution(String),
+}
+
+impl std::fmt::Display for ToolCallError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ProfileNotFound(message)
+            | Self::InvalidTool(message)
+            | Self::ServerUnavailable(message)
+            | Self::Timeout(message)
+            | Self::Execution(message) => formatter.write_str(message),
+            Self::Downstream { code, message, .. } => {
+                write!(formatter, "{message} (downstream code {code})")
+            }
+            Self::PolicyDenied { risk_level, .. } => {
+                write!(formatter, "Tool blocked by risk policy ({risk_level})")
+            }
+        }
+    }
+}
+
+/// 按错误的来源层分类，而不是靠错误文案。
+fn classify_request_error(error: RequestError) -> ToolCallError {
+    match error.kind {
+        RequestErrorKind::Rpc => match error.code {
+            Some(code) => ToolCallError::Downstream {
+                code,
+                message: error.message,
+                data: error.data,
+            },
+            None => ToolCallError::Execution(error.message),
+        },
+        RequestErrorKind::Timeout => ToolCallError::Timeout(error.message),
+        RequestErrorKind::Transport => ToolCallError::Execution(error.message),
+    }
+}
+
 pub struct ServerManager {
     slots: Arc<Mutex<HashMap<String, ServerSlot>>>,
     db: Arc<Database>,
     event_bus: Arc<EventBus>,
     connector: Arc<dyn McpConnector>,
+    authorization: Arc<ServerAuthorization>,
+    diagnostics: ServerDiagnostics,
 }
 
 #[derive(Clone, Copy)]
@@ -105,21 +143,73 @@ pub(crate) struct ServerTimeouts {
 
 impl ServerManager {
     pub fn new(db: Arc<Database>, event_bus: Arc<EventBus>) -> Self {
-        Self::with_connector(db, event_bus, Arc::new(StdioHttpConnector))
+        let authorization = Arc::new(ServerAuthorization::new(db.clone(), event_bus.clone()));
+        Self::with_connector_and_authorization(
+            db,
+            event_bus,
+            Arc::new(StdioHttpConnector {
+                authorization: authorization.clone(),
+            }),
+            authorization,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn new_with_credential_store(
+        db: Arc<Database>,
+        event_bus: Arc<EventBus>,
+        store: Arc<dyn crate::sidecar::services::server_authorization::CredentialStore>,
+    ) -> Self {
+        let authorization = Arc::new(ServerAuthorization::with_credential_store(
+            db.clone(),
+            event_bus.clone(),
+            store,
+        ));
+        Self::with_connector_and_authorization(
+            db,
+            event_bus,
+            Arc::new(StdioHttpConnector {
+                authorization: authorization.clone(),
+            }),
+            authorization,
+        )
     }
 
     /// 测试入口:注入自定义连接工厂,让 start_server 状态机可在没有真实子进程的情况下测。
+    #[cfg(test)]
     pub fn with_connector(
         db: Arc<Database>,
         event_bus: Arc<EventBus>,
         connector: Arc<dyn McpConnector>,
+    ) -> Self {
+        let authorization = Arc::new(ServerAuthorization::new(db.clone(), event_bus.clone()));
+        Self::with_connector_and_authorization(db, event_bus, connector, authorization)
+    }
+
+    fn with_connector_and_authorization(
+        db: Arc<Database>,
+        event_bus: Arc<EventBus>,
+        connector: Arc<dyn McpConnector>,
+        authorization: Arc<ServerAuthorization>,
     ) -> Self {
         Self {
             slots: Arc::new(Mutex::new(HashMap::new())),
             db,
             event_bus,
             connector,
+            authorization,
+            diagnostics: ServerDiagnostics::default(),
         }
+    }
+
+    pub fn authorization(&self) -> Arc<ServerAuthorization> {
+        self.authorization.clone()
+    }
+
+    /// 生产入口:开启 per-server 日志(<logs_dir>/<server_id>.log),测试默认关闭。
+    pub fn with_logs_dir(mut self, logs_dir: std::path::PathBuf) -> Self {
+        self.diagnostics = ServerDiagnostics::new(logs_dir);
+        self
     }
 
     pub async fn load_from_db(&self) {
@@ -140,6 +230,7 @@ impl ServerManager {
                     start_deadline: None,
                     start_timeout_ms: None,
                     session: None,
+                    health: HealthState::default(),
                 },
             );
         }
@@ -166,6 +257,7 @@ impl ServerManager {
                 start_deadline: None,
                 start_timeout_ms: None,
                 session: None,
+                health: HealthState::default(),
             },
         );
         managed
@@ -206,12 +298,13 @@ impl ServerManager {
         }
     }
 
-    pub async fn start_server(&self, id: &str) -> Result<(), String> {
+    pub async fn start_server(&self, id: &str) -> Result<(), RequestError> {
         let timeouts = self.get_timeout_settings();
-        let (should_wait, start_token, start_deadline, start_timeout_ms) = {
+        let config = self.get_stored_config(id);
+        let (should_wait, start_token, start_deadline, start_timeout_ms, diagnostics) = {
             let mut slots = self.slots.lock().await;
             let Some(slot) = slots.get_mut(id) else {
-                return Err(format!("Server {id} not found"));
+                return Err(format!("Server {id} not found").into());
             };
             match &slot.status {
                 ServerStatus::Running => return Ok(()),
@@ -220,9 +313,11 @@ impl ServerManager {
                     slot.start_token,
                     slot.start_deadline,
                     slot.start_timeout_ms,
+                    None,
                 ),
                 _ => {
                     slot.status = ServerStatus::Starting;
+                    slot.health = HealthState::default();
                     slot.start_token = slot.start_token.wrapping_add(1);
                     let wait_deadline = Instant::now()
                         + Duration::from_millis(timeouts.start_ms as u64)
@@ -234,6 +329,7 @@ impl ServerManager {
                         slot.start_token,
                         slot.start_deadline,
                         slot.start_timeout_ms,
+                        Some(self.begin_log_attempt(id, config.as_ref().ok())),
                     )
                 }
             }
@@ -242,25 +338,32 @@ impl ServerManager {
         if should_wait {
             return self
                 .wait_for_start(id, start_deadline, start_timeout_ms)
-                .await;
+                .await
+                .map_err(Into::into);
         }
 
         self.persist_server_status(id, "starting", None);
 
+        let diagnostics = diagnostics.expect("A new start must have a diagnostic attempt");
+
         let result =
             match tokio::time::timeout(Duration::from_millis(timeouts.start_ms as u64), async {
-                match self.get_stored_config(id) {
-                    Ok(config) => self.connector.connect(&config, timeouts).await,
-                    Err(err) => Err(err),
+                match config {
+                    Ok(config) => {
+                        self.connector
+                            .connect(&config, timeouts, diagnostics.clone())
+                            .await
+                    }
+                    Err(err) => Err(err.into()),
                 }
             })
             .await
             {
                 Ok(result) => result,
-                Err(_) => Err(format!(
+                Err(_) => Err(RequestError::timeout(format!(
                     "Server start timed out after {}",
                     format_timeout_ms(timeouts.start_ms)
-                )),
+                ))),
             };
 
         match result {
@@ -269,39 +372,55 @@ impl ServerManager {
                 let mut client = Some(client);
                 let accepted = {
                     let mut slots = self.slots.lock().await;
-                    if let Some(slot) = slots.get_mut(id) {
-                        if matches!(slot.status, ServerStatus::Starting)
-                            && slot.start_token == start_token
-                        {
+                    let result = self.cache_tools(id, slots.get(id), start_token, &tools);
+                    match &result {
+                        Ok(()) => {
+                            let slot = slots.get_mut(id).expect("accepted server exists");
                             slot.status = ServerStatus::Running;
                             slot.start_deadline = None;
                             slot.start_timeout_ms = None;
-                            let client = client
-                                .take()
-                                .expect("client should be available before session is accepted");
-                            slot.session = Some(Arc::new(tokio::sync::Mutex::new(client)));
-                            true
-                        } else {
-                            false
+                            slot.session = Some(Arc::new(Mutex::new(
+                                client.take().expect("new session exists"),
+                            )));
+                            self.persist_server_status(id, "running", None);
                         }
-                    } else {
-                        false
+                        Err(ToolRefreshError::Storage(error)) => {
+                            let slot = slots.get_mut(id).expect("validated server exists");
+                            slot.status = ServerStatus::Error(error.clone());
+                            slot.start_deadline = None;
+                            slot.start_timeout_ms = None;
+                            self.persist_server_status(id, "error", Some(error));
+                        }
+                        Err(_) => {}
                     }
+                    result
                 };
-                if !accepted {
-                    if let Some(mut client) = client {
-                        let _ = client.disconnect().await;
-                    }
-                    return Ok(());
+                if let Some(mut client) = client {
+                    let _ = client.disconnect().await;
                 }
-                self.cache_tools(id, &tools);
-                self.persist_server_status(id, "running", None);
-                self.spawn_death_watcher(id.to_string(), start_token, alive_rx);
-                Ok(())
+                match accepted {
+                    Ok(()) => {
+                        self.spawn_death_watcher(
+                            id.to_string(),
+                            start_token,
+                            alive_rx,
+                            diagnostics,
+                        );
+                        Ok(())
+                    }
+                    Err(ToolRefreshError::Changed) => Ok(()),
+                    Err(error) => {
+                        diagnostics.append_event(&format!("Start failed: {error}"));
+                        Err(error.to_string().into())
+                    }
+                }
             }
             Err(e) => {
                 let public_msg = public_server_start_error_message(&e);
                 let should_persist = {
+                    if e.http_status == Some(401) {
+                        let _ = self.authorization.mark_required(id).await;
+                    }
                     let mut slots = self.slots.lock().await;
                     if let Some(slot) = slots.get_mut(id) {
                         if matches!(slot.status, ServerStatus::Starting)
@@ -319,6 +438,7 @@ impl ServerManager {
                         false
                     }
                 };
+                diagnostics.append_event(&format!("Start failed: {}", e.diagnostic_message()));
                 if should_persist {
                     self.persist_server_status(id, "error", Some(&public_msg));
                     Err(e)
@@ -387,13 +507,12 @@ impl ServerManager {
 
     pub async fn start_auto_start_servers(&self) {
         let profile_repo = ProfileRepository::new(&self.db);
-        let _active_id = match profile_repo.find_active_id() {
-            Ok(Some(id)) => id,
-            _ => return,
-        };
-        let server_ids = match profile_repo.find_active_profile_server_ids() {
+        let server_ids = match profile_repo.find_required_profile_server_ids() {
             Ok(ids) => ids,
-            Err(_) => return,
+            Err(error) => {
+                tracing::error!(error = %error, "Failed to read auto-start server requirements");
+                return;
+            }
         };
 
         let slots = self.slots.lock().await;
@@ -416,47 +535,176 @@ impl ServerManager {
 
     pub async fn start_all_in_active_profile(&self) {
         let ids = ProfileRepository::new(&self.db)
-            .find_active_profile_server_ids()
+            .find_active_profile_required_server_ids()
             .unwrap_or_default();
         let _ = futures::future::join_all(ids.iter().map(|id| self.start_server(id))).await;
     }
 
     pub async fn stop_all_in_active_profile(&self) {
         let ids = ProfileRepository::new(&self.db)
-            .find_active_profile_server_ids()
+            .find_active_profile_required_server_ids()
             .unwrap_or_default();
         let _ = futures::future::join_all(ids.iter().map(|id| self.stop_server(id))).await;
     }
 
-    pub async fn call_tool(&self, exposed_name: &str, args: Value) -> Result<Value, String> {
-        let catalog = self.get_tool_catalog(None).await;
-        let owner = catalog
-            .iter()
-            .find(|t| t.exposed_name == exposed_name)
-            .ok_or_else(|| format!("Tool \"{exposed_name}\" not found or disabled"))?;
-
-        let session_arc = {
-            let slots = self.slots.lock().await;
-            let slot = slots
-                .get(&owner.server_id)
-                .ok_or_else(|| format!("Server \"{}\" is not running", owner.server_name))?;
-            slot.session
-                .clone()
-                .ok_or_else(|| format!("Server \"{}\" is not running", owner.server_name))
-        }?;
-
-        let request_timeout_ms = self.get_timeout_settings().request_ms;
-        let mut client = session_arc.lock().await;
-        client.set_request_timeout_ms(request_timeout_ms);
-        client.call_tool(&owner.tool_name, args).await
+    pub async fn call_tool(
+        &self,
+        exposed_name: &str,
+        args: Value,
+        agent_info: Option<&str>,
+        via: ToolCallVia,
+    ) -> Result<Value, ToolCallError> {
+        self.call_tool_for_profile(exposed_name, args, agent_info, via, None)
+            .await
     }
 
-    pub async fn get_tool_catalog(
+    pub async fn call_tool_for_profile(
+        &self,
+        exposed_name: &str,
+        args: Value,
+        agent_info: Option<&str>,
+        via: ToolCallVia,
+        profile_id: Option<&str>,
+    ) -> Result<Value, ToolCallError> {
+        let (exposure, read_error) = match self.tool_exposure_for_profile(profile_id).await {
+            Ok(exposure) => (Some(exposure), None),
+            Err(error) => (None, Some(error)),
+        };
+        let profile_id = exposure
+            .as_ref()
+            .and_then(|exposure| exposure.profile_id.as_deref());
+        let owner = exposure.as_ref().and_then(|exposure| {
+            exposure
+                .tools
+                .iter()
+                .find(|tool| tool.exposed_name.as_deref() == Some(exposed_name))
+        });
+
+        let start_time = Instant::now();
+        let not_found =
+            || ToolCallError::InvalidTool(format!("Tool \"{exposed_name}\" not found or disabled"));
+        let result = match (read_error, owner) {
+            (Some(error), _) => Err(error),
+            (None, None) => Err(not_found()),
+            (None, Some(tool)) => match tool.access {
+                ToolAccess::Callable => {
+                    let server_id = tool.server_id.clone();
+                    let server_name = tool.server_name.clone();
+                    let tool_name = tool.tool_name.clone();
+                    async {
+                        let unavailable = || {
+                            ToolCallError::ServerUnavailable(format!(
+                                "Server \"{server_name}\" is not running"
+                            ))
+                        };
+                        let session_arc = {
+                            let slots = self.slots.lock().await;
+                            let slot = slots.get(&server_id).ok_or_else(unavailable)?;
+                            slot.session.clone().ok_or_else(unavailable)?
+                        };
+
+                        let request_timeout_ms = self.get_timeout_settings().request_ms;
+                        let mut client = session_arc.lock().await;
+                        client.set_request_timeout_ms(request_timeout_ms);
+                        client
+                            .call_tool(&tool_name, args.clone())
+                            .await
+                            .map_err(classify_request_error)
+                    }
+                    .await
+                }
+                ToolAccess::BlockedByRisk => Err(ToolCallError::PolicyDenied {
+                    risk_level: tool.risk.as_str().to_string(),
+                    hint: "This tool is marked destructive and the governing profile blocks destructive tools. Ask the user to change the profile risk policy if it is really needed.".to_string(),
+                }),
+                ToolAccess::ServerUnavailable => Err(ToolCallError::ServerUnavailable(format!(
+                    "Server \"{}\" is not running",
+                    tool.server_name
+                ))),
+                ToolAccess::ToolDisabled | ToolAccess::ServerDisabled => Err(not_found()),
+            },
+        };
+        let error = result.as_ref().err().map(ToString::to_string);
+        let refusal = match &result {
+            Err(ToolCallError::PolicyDenied { .. }) => Some("policy_risk"),
+            _ => None,
+        };
+        AuditRecorder::record(
+            &self.db,
+            ToolCallRecord {
+                profile_id,
+                server_id: owner.map(|tool| tool.server_id.as_str()),
+                tool_name: exposed_name,
+                arguments: &args,
+                result: result.as_ref().ok(),
+                error: error.as_deref(),
+                duration_ms: if owner.is_some() {
+                    start_time.elapsed().as_millis() as i64
+                } else {
+                    0
+                },
+                agent_info,
+                via,
+                refusal,
+            },
+        );
+        result
+    }
+
+    /// 对运行中的 Server 重新发现工具，不重启进程。
+    pub async fn refresh_server_tools(&self, server_id: &str) -> Result<usize, ToolRefreshError> {
+        let (session, token) = {
+            let slots = self.slots.lock().await;
+            let slot = slots.get(server_id).ok_or(ToolRefreshError::NotFound)?;
+            if !matches!(slot.status, ServerStatus::Running) {
+                return Err(ToolRefreshError::NotRunning);
+            }
+            (
+                slot.session.clone().ok_or(ToolRefreshError::NotRunning)?,
+                slot.start_token,
+            )
+        };
+        // 会话锁保留到接纳结束，防止同一会话的后一次刷新先提交。
+        let client = session.lock().await;
+        let result = client.list_tools().await;
+        let slots = self.slots.lock().await;
+        let slot = slots.get(server_id).ok_or(ToolRefreshError::Changed)?;
+        if slot.start_token != token || !matches!(slot.status, ServerStatus::Running) {
+            return Err(ToolRefreshError::Changed);
+        }
+        let tools = result.map_err(ToolRefreshError::Upstream)?;
+        self.cache_tools(server_id, Some(slot), token, &tools)?;
+        Ok(tools.len())
+    }
+
+    pub(crate) async fn tool_exposure(&self) -> Result<ToolExposure, ToolCallError> {
+        let loaded = ToolCatalogService::load_active_profile(&self.db).map_err(|error| {
+            tracing::error!(error = %error, "Failed to read tool exposure");
+            ToolCallError::Execution("Unable to read tool exposure".into())
+        })?;
+        let callable_ids = self.get_callable_server_ids().await;
+        Ok(loaded.resolve(Some(&callable_ids)))
+    }
+
+    pub(crate) async fn tool_exposure_for_profile(
         &self,
         profile_id: Option<&str>,
-    ) -> Vec<crate::sidecar::services::tool_catalog::ToolCatalogEntry> {
+    ) -> Result<ToolExposure, ToolCallError> {
+        let Some(profile_id) = profile_id else {
+            return self.tool_exposure().await;
+        };
+        let loaded =
+            ToolCatalogService::load_profile(&self.db, Some(profile_id)).map_err(|error| {
+                tracing::error!(error = %error, "Failed to read tool exposure");
+                ToolCallError::Execution("Unable to read tool exposure".into())
+            })?;
+        if !loaded.has_profile() {
+            return Err(ToolCallError::ProfileNotFound(format!(
+                "Profile not found: {profile_id}"
+            )));
+        }
         let callable_ids = self.get_callable_server_ids().await;
-        ToolCatalogService::get_tool_catalog(&self.db, profile_id, Some(&callable_ids))
+        Ok(loaded.resolve(Some(&callable_ids)))
     }
 
     pub async fn get_tool_details(
@@ -482,12 +730,12 @@ impl ServerManager {
         server_id: String,
         start_token: u64,
         alive_rx: Option<tokio::sync::watch::Receiver<bool>>,
+        diagnostics: DiagnosticAttempt,
     ) {
         let Some(mut rx) = alive_rx else { return };
         let slots = self.slots.clone();
         let db = self.db.clone();
         let event_bus = self.event_bus.clone();
-
         tokio::spawn(async move {
             while rx.changed().await.is_ok() {
                 if !*rx.borrow_and_update() {
@@ -509,6 +757,7 @@ impl ServerManager {
                     }
                     let repo = ServerRepository::new(&db);
                     let _ = repo.update_status(&server_id, "error", Some(&msg));
+                    diagnostics.append_event(&msg);
                     event_bus.emit(Evt::ServerStatus {
                         server_id: server_id.clone(),
                         status: "error".into(),
@@ -520,12 +769,27 @@ impl ServerManager {
         });
     }
 
-    fn cache_tools(&self, server_id: &str, tools: &[ToolInsert]) {
-        let repo = ToolDiscoveryRepository::new(&self.db);
-        let _ = repo.replace_tools_for_server(server_id, tools);
+    /// 调用方持有 slots 锁；校验、保存与发布之间不得插入停止或重启。
+    fn cache_tools(
+        &self,
+        server_id: &str,
+        slot: Option<&ServerSlot>,
+        start_token: u64,
+        tools: &[ToolInsert],
+    ) -> Result<(), ToolRefreshError> {
+        let slot = slot.ok_or(ToolRefreshError::Changed)?;
+        if slot.start_token != start_token
+            || !matches!(slot.status, ServerStatus::Starting | ServerStatus::Running)
+        {
+            return Err(ToolRefreshError::Changed);
+        }
+        ToolDiscoveryRepository::new(&self.db)
+            .replace_tools_for_server(server_id, tools)
+            .map_err(ToolRefreshError::Storage)?;
         self.event_bus.emit(Evt::ServerTools {
             server_id: server_id.to_string(),
         });
+        Ok(())
     }
 
     fn persist_server_status(&self, id: &str, status: &str, error_message: Option<&str>) {
@@ -544,6 +808,7 @@ impl ServerManager {
             .find_by_id(id)?
             .ok_or_else(|| format!("Server {id} not found"))?;
         Ok(StoredServerConfig {
+            id: server.id,
             name: server.name,
             connection_type: server.connection_type,
             command: server.command,
@@ -553,6 +818,18 @@ impl ServerManager {
             headers: server.headers,
             working_dir: server.working_dir,
         })
+    }
+
+    /// 启动状态锁内登记 attempt，确保并发启动与日志代次的顺序一致。
+    fn begin_log_attempt(
+        &self,
+        id: &str,
+        config: Option<&StoredServerConfig>,
+    ) -> DiagnosticAttempt {
+        let command_line = config
+            .map(StoredServerConfig::command_line)
+            .unwrap_or_else(|| "<config unavailable>".to_string());
+        self.diagnostics.begin_attempt(id, &command_line)
     }
 
     fn get_timeout_settings(&self) -> ServerTimeouts {
@@ -569,6 +846,7 @@ impl ServerManager {
 }
 
 pub(crate) struct StoredServerConfig {
+    id: String,
     name: String,
     connection_type: String,
     command: Option<String>,
@@ -579,173 +857,37 @@ pub(crate) struct StoredServerConfig {
     working_dir: Option<String>,
 }
 
-fn verify_command_available(command: &str, env: &HashMap<String, String>) -> Result<(), String> {
-    let path = std::path::Path::new(command);
-    if path.is_absolute() {
-        if !path.exists() {
-            return Err(format!(
-                "Command \"{command}\" is not executable while starting this stdio server."
-            ));
+impl StoredServerConfig {
+    /// 仅供 Server Diagnostics 脱敏后写入的启动描述。
+    fn command_line(&self) -> String {
+        if self.connection_type == "stdio" {
+            let args = self
+                .args
+                .as_ref()
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            format!("{} {}", self.command.as_deref().unwrap_or(""), args)
+                .trim()
+                .to_string()
+        } else {
+            self.url.clone().unwrap_or_default()
         }
-        return Ok(());
-    }
-    if find_executable_on_path(command, env).is_none() {
-        return Err(format!(
-            "Command \"{command}\" was not found on PATH while starting this stdio server."
-        ));
-    }
-    Ok(())
-}
-
-pub fn public_server_start_error_message(err: &str) -> String {
-    if let Some(cmd) = extract_missing_command(err) {
-        return format!("Command \"{cmd}\" was not found. Configure an absolute command path or update this server environment.");
-    }
-    if err.contains("not executable") {
-        return "Server failed to start. Check that the command path exists and has execute permission.".to_string();
-    }
-    if let Some(message) = extract_remote_mcp_error_message(err) {
-        return format!("Server failed to start: {message}");
-    }
-    if let Some(summary) = extract_stdio_stderr_summary(err) {
-        return format!("Server failed to start: {summary}");
-    }
-    "Server failed to start. Check logs for details.".to_string()
-}
-
-fn format_timeout_ms(timeout_ms: u32) -> String {
-    if timeout_ms.is_multiple_of(1000) {
-        format!("{}s", timeout_ms / 1000)
-    } else {
-        format!("{timeout_ms}ms")
-    }
-}
-
-fn extract_missing_command(err: &str) -> Option<String> {
-    let re = regex_lite::Regex::new(r#"Command "([^"]+)" was not found"#).ok()?;
-    let caps = re.captures(err)?;
-    Some(caps[1].to_string())
-}
-
-fn extract_stdio_stderr_summary(err: &str) -> Option<&str> {
-    err.split_once(". stdio stderr: ")
-        .map(|(_, summary)| summary.trim())
-        .filter(|summary| !summary.is_empty())
-}
-
-fn extract_remote_mcp_error_message(err: &str) -> Option<&str> {
-    err.strip_prefix("Remote MCP server error: ")
-        .map(str::trim)
-        .filter(|message| !message.is_empty())
-}
-
-/// 真实连接工厂适配器。按 connection_type 分派到 stdio/http 连接,
-/// 在内部完成环境变量构建、命令可用性检查、header 解析、MCP 握手,
-/// 然后返回一个装在 Box<dyn McpSession> 里的 McpClient。
-struct StdioHttpConnector;
-
-impl McpConnector for StdioHttpConnector {
-    fn connect<'a>(
-        &'a self,
-        config: &'a StoredServerConfig,
-        timeouts: ServerTimeouts,
-    ) -> BoxedConnectFuture<'a> {
-        Box::pin(async move {
-            match config.connection_type.as_str() {
-                "stdio" => Self::connect_stdio(config, timeouts).await,
-                "http" => Self::connect_http(config, timeouts).await,
-                other => Err(format!("Unknown connection type: {other}")),
-            }
-        })
-    }
-}
-
-impl StdioHttpConnector {
-    async fn connect_stdio(
-        config: &StoredServerConfig,
-        timeouts: ServerTimeouts,
-    ) -> Result<(Vec<ToolInsert>, Box<dyn McpSession>), String> {
-        let command = config
-            .command
-            .as_deref()
-            .ok_or("stdio server requires command")?;
-
-        let parent_env: HashMap<String, String> = std::env::vars().collect();
-        let server_env = config
-            .env
-            .as_ref()
-            .and_then(|v| serde_json::from_value(v.clone()).ok());
-        let env = build_stdio_environment(&parent_env, server_env.as_ref());
-
-        verify_command_available(command, &env)?;
-
-        let args: Vec<String> = config
-            .args
-            .as_ref()
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-
-        let mut client = McpClient::connect_stdio(StdioConnectConfig {
-            server_name: config.name.clone(),
-            command: command.to_string(),
-            args,
-            cwd: config.working_dir.clone(),
-            env,
-            request_timeout_ms: timeouts.start_ms,
-        })
-        .await?;
-
-        let tools = client.list_tools().await?;
-        client.set_request_timeout_ms(timeouts.request_ms);
-
-        Ok((tools, Box::new(client)))
-    }
-
-    async fn connect_http(
-        config: &StoredServerConfig,
-        timeouts: ServerTimeouts,
-    ) -> Result<(Vec<ToolInsert>, Box<dyn McpSession>), String> {
-        let url = config.url.as_deref().ok_or("http server requires url")?;
-
-        let headers = config
-            .headers
-            .as_ref()
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        let env = config
-            .env
-            .as_ref()
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        let headers = crate::sidecar::mcp::transport::http_client::resolve_http_headers(
-            Some(&headers),
-            Some(&env),
-        );
-
-        let mut client = McpClient::connect_http(HttpConnectConfig {
-            server_name: config.name.clone(),
-            url: url.to_string(),
-            headers,
-            request_timeout_ms: timeouts.start_ms,
-        })
-        .await?;
-
-        let tools = client.list_tools().await?;
-        client.set_request_timeout_ms(timeouts.request_ms);
-
-        Ok((tools, Box::new(client)))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::session::BoxedConnectFuture;
     use super::*;
     use crate::sidecar::db::profile_repo::ProfileRepository;
+    use std::future::Future;
+    use std::pin::Pin;
     use std::time::SystemTime;
 
     fn temp_data_dir(test_name: &str) -> std::path::PathBuf {
@@ -957,7 +1099,7 @@ process.stdin.on("data", (chunk) => {{
     fn public_error_prefers_stdio_stderr_summary() {
         assert_eq!(
             public_server_start_error_message(
-                "request timed out after 30s. stdio stderr: npm ERR! package not found"
+                &"request timed out after 30s. stdio stderr: npm ERR! package not found".into()
             ),
             "Server failed to start: npm ERR! package not found"
         );
@@ -966,8 +1108,8 @@ process.stdin.on("data", (chunk) => {{
     #[test]
     fn public_error_falls_back_without_stdio_stderr_summary() {
         assert_eq!(
-            public_server_start_error_message("request timed out after 30s"),
-            "Server failed to start. Check logs for details."
+            public_server_start_error_message(&"request timed out after 30s".into()),
+            "Server failed to start. Check logs for details.\nrequest timed out after 30s"
         );
     }
 
@@ -975,7 +1117,7 @@ process.stdin.on("data", (chunk) => {{
     fn public_error_exposes_remote_mcp_error_message() {
         assert_eq!(
             public_server_start_error_message(
-                "Remote MCP server error: Bad Request: No valid session ID provided"
+                &"Remote MCP server error: Bad Request: No valid session ID provided".into()
             ),
             "Server failed to start: Bad Request: No valid session ID provided"
         );
@@ -1114,12 +1256,20 @@ process.stdin.on("data", (chunk) => {{
 
         let err = tokio::time::timeout(
             std::time::Duration::from_millis(6_500),
-            manager.call_tool("phase__echo", serde_json::json!({})),
+            manager.call_tool(
+                "phase__echo",
+                serde_json::json!({}),
+                None,
+                ToolCallVia::Direct,
+            ),
         )
         .await
         .expect("tool call should return before the outer timeout")
         .expect_err("runtime requests should restore the configured request timeout");
-        assert!(err.contains("timed out after 5s"));
+        assert!(
+            err.to_string().contains("timed out after 5s"),
+            "unexpected request error: {err}"
+        );
 
         manager.stop_server(&server_id).await.expect("stop failed");
         let _ = std::fs::remove_dir_all(data_dir);
@@ -1238,7 +1388,12 @@ process.stdin.on("data", (chunk) => {{
         .expect("server start should return before the outer timeout");
         let err = result.expect_err("slow first start should fail");
 
-        assert!(err.contains("Server start timed out after 5s"));
+        // 握手期请求超时被钳制到 start_ms(session.rs:111),与外层启动超时
+        // 同 deadline 竞速,任一层先触发均证明 5s deadline 被尊重(同 :966 断言)
+        assert!(
+            err.message.contains("timed out after 5s"),
+            "unexpected start error: {err}"
+        );
         let runtime = manager
             .get_server(&server_id)
             .await
@@ -1250,10 +1405,10 @@ process.stdin.on("data", (chunk) => {{
             .expect("server should load")
             .expect("server should exist");
         assert_eq!(stored.status, "error");
-        assert_eq!(
-            stored.error_message.as_deref(),
-            Some("Server failed to start. Check logs for details.")
-        );
+        assert!(stored.error_message.as_deref().is_some_and(|message| {
+            message.starts_with("Server failed to start. Check logs for details.\n")
+                && message.contains("timed out after 5s")
+        }));
 
         let _ = std::fs::remove_dir_all(data_dir);
     }
@@ -1440,7 +1595,7 @@ process.stdin.on("data", (chunk) => {{
             .start_server(&server_id)
             .await
             .expect_err("tool discovery should fail");
-        assert_eq!(err.matches(". stdio stderr: ").count(), 1);
+        assert_eq!(err.message.matches(". stdio stderr: ").count(), 1);
 
         let stored = ServerRepository::new(&db)
             .find_by_id(&server_id)
@@ -1486,9 +1641,19 @@ process.stdin.on("data", (chunk) => {{
             tokio::spawn(async move { manager.start_auto_start_servers().await })
         };
 
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        let starts = std::fs::read_to_string(&marker).unwrap_or_default();
-        let fast_started_before_slow_completed = starts.lines().any(|line| line == "fast");
+        // 轮询而非固定 sleep:慢 CI runner 上 node 冷启动可能远超 150ms。
+        // slow 脚本自带 400ms 延迟,2s 内 fast 仍未标记即可判定未并发启动。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let fast_started_before_slow_completed = loop {
+            let starts = std::fs::read_to_string(&marker).unwrap_or_default();
+            if starts.lines().any(|line| line == "fast") {
+                break true;
+            }
+            if std::time::Instant::now() > deadline {
+                break false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
 
         auto_start.await.expect("auto-start task failed");
         manager
@@ -1503,7 +1668,8 @@ process.stdin.on("data", (chunk) => {{
 
         assert!(
             fast_started_before_slow_completed,
-            "fast auto-start server should begin before slow server finishes; starts: {starts:?}"
+            "fast auto-start server should begin before slow server finishes; marker: {}",
+            std::fs::read_to_string(&marker).unwrap_or_default()
         );
     }
 
@@ -1511,11 +1677,35 @@ process.stdin.on("data", (chunk) => {{
 
     /// 假会话:记录调用,不做任何 I/O。
     struct FakeSession {
+        ping_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         timeout_calls: Arc<std::sync::atomic::AtomicU32>,
         disconnected: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl McpSession for FakeSession {
+        fn ping(
+            &self,
+            _timeout: Duration,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            (),
+                            crate::sidecar::mcp::transport::request_error::RequestError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async move {
+                if let Some((started, finish)) = &self.ping_gate {
+                    started.notify_one();
+                    finish.notified().await;
+                }
+                Ok(())
+            })
+        }
+
         fn list_tools(
             &self,
         ) -> Pin<Box<dyn Future<Output = Result<Vec<ToolInsert>, String>> + Send + '_>> {
@@ -1525,7 +1715,7 @@ process.stdin.on("data", (chunk) => {{
             &'a self,
             _tool_name: &'a str,
             _args: Value,
-        ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Value, RequestError>> + Send + 'a>> {
             Box::pin(async move { Ok(serde_json::json!({})) })
         }
         fn disconnect(&mut self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
@@ -1548,6 +1738,7 @@ process.stdin.on("data", (chunk) => {{
     struct FakeConnector {
         connect_calls: Arc<std::sync::atomic::AtomicU32>,
         timeout_calls: Arc<std::sync::atomic::AtomicU32>,
+        fail_name: Option<String>,
     }
 
     impl FakeConnector {
@@ -1558,6 +1749,18 @@ process.stdin.on("data", (chunk) => {{
                 Self {
                     connect_calls: calls.clone(),
                     timeout_calls: timeouts,
+                    fail_name: None,
+                },
+                calls,
+            )
+        }
+
+        fn failing(name: &str) -> (Self, Arc<std::sync::atomic::AtomicU32>) {
+            let (connector, calls) = Self::new();
+            (
+                Self {
+                    fail_name: Some(name.to_string()),
+                    ..connector
                 },
                 calls,
             )
@@ -1567,16 +1770,21 @@ process.stdin.on("data", (chunk) => {{
     impl McpConnector for FakeConnector {
         fn connect<'a>(
             &'a self,
-            _config: &'a StoredServerConfig,
+            config: &'a StoredServerConfig,
             _timeouts: ServerTimeouts,
+            _diagnostics: DiagnosticAttempt,
         ) -> BoxedConnectFuture<'a> {
             self.connect_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_name.as_deref() == Some(config.name.as_str()) {
+                return Box::pin(async { Err("planned auto-start failure".into()) });
+            }
             let timeout_calls = self.timeout_calls.clone();
             Box::pin(async move {
                 Ok((
                     vec![],
                     Box::new(FakeSession {
+                        ping_gate: None,
                         timeout_calls,
                         disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     }) as Box<dyn McpSession>,
@@ -1601,6 +1809,225 @@ process.stdin.on("data", (chunk) => {{
             connector,
         ));
         (db, manager)
+    }
+
+    #[tokio::test]
+    async fn auto_start_uses_the_union_of_legacy_and_composed_profiles() {
+        let data_dir = temp_data_dir("auto-start-profile-union");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (connector, calls) = FakeConnector::new();
+        let (db, manager) = build_manager_with_fake_connector(&data_dir, Arc::new(connector));
+        let profiles = ProfileRepository::new(&db);
+        let active_id = profiles.find_active_id().unwrap().unwrap();
+        let mut ids = std::collections::HashMap::new();
+        for (name, auto_start) in [
+            ("a", true),
+            ("b", true),
+            ("c", true),
+            ("d", true),
+            ("e", false),
+        ] {
+            let id = uuid::Uuid::new_v4().to_string();
+            insert_stdio_server(&db, &id, name, "unused".into(), auto_start, 0);
+            crate::sidecar::db::tool_discovery_repo::ToolDiscoveryRepository::new(&db)
+                .replace_tools_for_server(
+                    &id,
+                    &[crate::sidecar::db::tool_discovery_repo::ToolInsert {
+                        name: "run".into(),
+                        description: None,
+                        input_schema: None,
+                    }],
+                )
+                .unwrap();
+            ids.insert(name, id);
+        }
+        profiles
+            .assign_to_active_profile(&[ids["a"].clone()])
+            .unwrap();
+        let composed = profiles.create("Composed").unwrap();
+        let group = crate::sidecar::db::tool_group_repo::ToolGroupRepository::new(&db)
+            .create(
+                "Group C",
+                &[crate::sidecar::db::tool_group_repo::ToolGroupToolInput {
+                    server_id: ids["c"].clone(),
+                    tool_name: "run".into(),
+                }],
+            )
+            .unwrap();
+        let manual_tools = vec![
+            crate::sidecar::db::profile_repo::InitialPin {
+                server_id: ids["a"].clone(),
+                tool_name: "run".into(),
+            },
+            crate::sidecar::db::profile_repo::InitialPin {
+                server_id: ids["b"].clone(),
+                tool_name: "run".into(),
+            },
+            crate::sidecar::db::profile_repo::InitialPin {
+                server_id: ids["e"].clone(),
+                tool_name: "run".into(),
+            },
+        ];
+        profiles
+            .update(
+                &composed.id,
+                crate::sidecar::db::profile_repo::ProfileUpdate {
+                    membership_mode: Some(
+                        crate::sidecar::db::profile_repo::MembershipMode::Composed,
+                    ),
+                    tool_group_ids: Some(&[group.id]),
+                    manual_tools: Some(&manual_tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        profiles
+            .upsert_profile_server(&composed.id, &ids["a"], Some(false), None)
+            .unwrap();
+        profiles
+            .upsert_profile_server(&composed.id, &ids["b"], Some(true), None)
+            .unwrap();
+        profiles
+            .upsert_profile_server(&composed.id, &ids["e"], Some(true), None)
+            .unwrap();
+        assert_ne!(active_id, composed.id);
+        manager.load_from_db().await;
+
+        manager.start_auto_start_servers().await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        for name in ["a", "b", "c"] {
+            assert_eq!(
+                manager.get_server(&ids[name]).await.unwrap().status,
+                "running"
+            );
+        }
+        for name in ["d", "e"] {
+            assert_eq!(
+                manager.get_server(&ids[name]).await.unwrap().status,
+                "stopped"
+            );
+        }
+        manager.start_auto_start_servers().await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn auto_start_failure_does_not_block_other_servers() {
+        let data_dir = temp_data_dir("auto-start-failure-isolation");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (connector, calls) = FakeConnector::failing("bad");
+        let (db, manager) = build_manager_with_fake_connector(&data_dir, Arc::new(connector));
+        let good_id = uuid::Uuid::new_v4().to_string();
+        let bad_id = uuid::Uuid::new_v4().to_string();
+        insert_stdio_server(&db, &good_id, "good", "unused".into(), true, 0);
+        insert_stdio_server(&db, &bad_id, "bad", "unused".into(), true, 1);
+        ProfileRepository::new(&db)
+            .assign_to_active_profile(&[good_id.clone(), bad_id.clone()])
+            .unwrap();
+        manager.load_from_db().await;
+
+        manager.start_auto_start_servers().await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            manager.get_server(&good_id).await.unwrap().status,
+            "running"
+        );
+        assert_eq!(manager.get_server(&bad_id).await.unwrap().status, "error");
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn busy_probe_does_not_count_failure_or_change_lifecycle() {
+        let data_dir = temp_data_dir("health-busy");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (connector, _) = FakeConnector::new();
+        let (db, manager) = build_manager_with_fake_connector(&data_dir, Arc::new(connector));
+        let id = uuid::Uuid::new_v4().to_string();
+        insert_stdio_server(&db, &id, "health", "unused".into(), false, 0);
+        manager.load_from_db().await;
+        manager.start_server(&id).await.unwrap();
+        let session = manager
+            .slots
+            .lock()
+            .await
+            .get(&id)
+            .unwrap()
+            .session
+            .clone()
+            .unwrap();
+        let guard = session.lock().await;
+        assert!(matches!(
+            manager.check_health(&id, false).await,
+            Err(HealthCheckError::Busy)
+        ));
+        assert_eq!(
+            manager.health_snapshots().await[0]
+                .health
+                .consecutive_failures,
+            0
+        );
+        drop(guard);
+        assert_eq!(
+            manager.check_health(&id, true).await.unwrap().health.status,
+            health::HealthStatus::Healthy
+        );
+        assert_eq!(manager.get_server(&id).await.unwrap().status, "running");
+        manager.stop_server(&id).await.unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn stopped_server_discards_in_flight_probe_result() {
+        let data_dir = temp_data_dir("health-stale");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (connector, _) = FakeConnector::new();
+        let (db, manager) = build_manager_with_fake_connector(&data_dir, Arc::new(connector));
+        let id = uuid::Uuid::new_v4().to_string();
+        insert_stdio_server(&db, &id, "health", "unused".into(), false, 0);
+        manager.load_from_db().await;
+        manager.start_server(&id).await.unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let session = manager
+            .slots
+            .lock()
+            .await
+            .get(&id)
+            .unwrap()
+            .session
+            .clone()
+            .unwrap();
+        *session.lock().await = Box::new(FakeSession {
+            ping_gate: Some((started.clone(), finish.clone())),
+            timeout_calls: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let task_manager = manager.clone();
+        let task_id = id.clone();
+        let probe = tokio::spawn(async move { task_manager.check_health(&task_id, true).await });
+        started.notified().await;
+        let task_manager = manager.clone();
+        let task_id = id.clone();
+        let stop = tokio::spawn(async move { task_manager.stop_server(&task_id).await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while manager.get_server(&id).await.unwrap().status != "stopped" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stop should update lifecycle before waiting for the probe");
+        finish.notify_one();
+        assert!(matches!(
+            probe.await.unwrap(),
+            Err(HealthCheckError::Changed)
+        ));
+        stop.await.unwrap().unwrap();
+        assert_eq!(
+            manager.health_snapshots().await[0].health.status,
+            health::HealthStatus::Unknown
+        );
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
@@ -1738,5 +2165,722 @@ process.stdin.on("data", (chunk) => {{
         );
 
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    /// 三个 server:`pinned` 和 `grouped` 稍后会被组合进一个 composed Profile,
+    /// `legacy_only` 只属于原来的 legacy Profile。返回 (pinned, grouped, legacy_only)。
+    fn insert_composition_fixture(db: &Database) -> (String, String, String) {
+        let pinned = uuid::Uuid::new_v4().to_string();
+        let grouped = uuid::Uuid::new_v4().to_string();
+        let legacy_only = uuid::Uuid::new_v4().to_string();
+        insert_stdio_server(db, &pinned, "pinned", "unused".into(), false, 0);
+        insert_stdio_server(db, &grouped, "grouped", "unused".into(), false, 1);
+        insert_stdio_server(db, &legacy_only, "legacy-only", "unused".into(), false, 2);
+        ProfileRepository::new(db)
+            .assign_to_active_profile(&[legacy_only.clone()])
+            .expect("seed legacy membership");
+        (pinned, grouped, legacy_only)
+    }
+
+    /// 新建并激活一个 composed Profile:手动置顶 `pinned` 的 `run`,再加入一个
+    /// 包含 `grouped` 的工具组。组合引用的是发现记录,所以先补上工具发现。
+    fn activate_composed_profile(db: &Database, pinned: &str, grouped: &str) {
+        for id in [pinned, grouped] {
+            ToolDiscoveryRepository::new(db)
+                .replace_tools_for_server(
+                    id,
+                    &[ToolInsert {
+                        name: "run".into(),
+                        description: None,
+                        input_schema: None,
+                    }],
+                )
+                .expect("discover tool");
+        }
+        let profiles = ProfileRepository::new(db);
+        let composed = profiles
+            .create("Composed")
+            .expect("create composed profile");
+        let group = crate::sidecar::db::tool_group_repo::ToolGroupRepository::new(db)
+            .create(
+                "Group",
+                &[crate::sidecar::db::tool_group_repo::ToolGroupToolInput {
+                    server_id: grouped.to_string(),
+                    tool_name: "run".into(),
+                }],
+            )
+            .expect("create tool group");
+        profiles
+            .update(
+                &composed.id,
+                crate::sidecar::db::profile_repo::ProfileUpdate {
+                    membership_mode: Some(
+                        crate::sidecar::db::profile_repo::MembershipMode::Composed,
+                    ),
+                    tool_group_ids: Some(&[group.id]),
+                    manual_tools: Some(&[crate::sidecar::db::profile_repo::InitialPin {
+                        server_id: pinned.to_string(),
+                        tool_name: "run".into(),
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .expect("compose profile");
+        profiles
+            .activate(&composed.id)
+            .expect("activate composed profile");
+    }
+
+    #[tokio::test]
+    async fn batch_start_follows_a_composed_active_profile() {
+        // 活跃 Profile 是 composed 模式时,"全部启动"按组合需求(手动置顶 + 工具组)
+        // 取服务器;只属于其他 Profile 的 server 不受影响。
+        let data_dir = temp_data_dir("batch-composed-start");
+        std::fs::create_dir_all(&data_dir).expect("failed to create temp dir");
+
+        let (connector, _connect_calls) = FakeConnector::new();
+        let (db, manager) = build_manager_with_fake_connector(&data_dir, Arc::new(connector));
+        let (pinned, grouped, legacy_only) = insert_composition_fixture(&db);
+        activate_composed_profile(&db, &pinned, &grouped);
+
+        manager.load_from_db().await;
+
+        manager.start_all_in_active_profile().await;
+        assert_eq!(manager.get_server(&pinned).await.unwrap().status, "running");
+        assert_eq!(
+            manager.get_server(&grouped).await.unwrap().status,
+            "running"
+        );
+        assert_eq!(
+            manager.get_server(&legacy_only).await.unwrap().status,
+            "stopped",
+            "only the inactive legacy profile needs it"
+        );
+
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn batch_stop_follows_a_composed_active_profile() {
+        // 服务器先运行,之后才被组合进活跃 Profile:"全部停止"只停组合所需的两个,
+        // 只属于其他 Profile 的 server 保持运行。
+        let data_dir = temp_data_dir("batch-composed-stop");
+        std::fs::create_dir_all(&data_dir).expect("failed to create temp dir");
+
+        let (connector, _connect_calls) = FakeConnector::new();
+        let (db, manager) = build_manager_with_fake_connector(&data_dir, Arc::new(connector));
+        let (pinned, grouped, legacy_only) = insert_composition_fixture(&db);
+
+        manager.load_from_db().await;
+        for id in [&pinned, &grouped, &legacy_only] {
+            manager.start_server(id).await.expect("start server");
+        }
+        // 启动会触发工具发现并整表替换该 server 的发现记录,组合要写在它之后。
+        activate_composed_profile(&db, &pinned, &grouped);
+
+        manager.stop_all_in_active_profile().await;
+        assert_eq!(manager.get_server(&pinned).await.unwrap().status, "stopped");
+        assert_eq!(
+            manager.get_server(&grouped).await.unwrap().status,
+            "stopped"
+        );
+        assert_eq!(
+            manager.get_server(&legacy_only).await.unwrap().status,
+            "running",
+            "only the inactive legacy profile needs it"
+        );
+
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    struct DiscoveryConnector {
+        gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        disconnected: Arc<std::sync::atomic::AtomicBool>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        fail_refresh: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct DiscoverySession {
+        gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        disconnected: Arc<std::sync::atomic::AtomicBool>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        fail_refresh: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    fn discovered(name: &str) -> Vec<ToolInsert> {
+        vec![ToolInsert {
+            name: name.into(),
+            description: None,
+            input_schema: None,
+        }]
+    }
+
+    impl McpConnector for DiscoveryConnector {
+        fn connect<'a>(
+            &'a self,
+            _config: &'a StoredServerConfig,
+            _timeouts: ServerTimeouts,
+            _diagnostics: DiagnosticAttempt,
+        ) -> BoxedConnectFuture<'a> {
+            Box::pin(async move {
+                Ok((
+                    discovered("initial"),
+                    Box::new(DiscoverySession {
+                        gate: self.gate.clone(),
+                        disconnected: self.disconnected.clone(),
+                        calls: self.calls.clone(),
+                        fail_refresh: self.fail_refresh.clone(),
+                    }) as Box<dyn McpSession>,
+                ))
+            })
+        }
+    }
+
+    impl McpSession for DiscoverySession {
+        fn ping(
+            &self,
+            _timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RequestError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_tools(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<ToolInsert>, String>> + Send + '_>> {
+            Box::pin(async move {
+                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if call == 0 {
+                    if let Some((started, finish)) = &self.gate {
+                        started.notify_one();
+                        finish.notified().await;
+                    }
+                }
+                if self.fail_refresh.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("Downstream discovery failed".into());
+                }
+                Ok(discovered(&format!("refreshed-{call}")))
+            })
+        }
+        fn call_tool<'a>(
+            &'a self,
+            _name: &'a str,
+            _args: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, RequestError>> + Send + 'a>> {
+            Box::pin(async { Ok(serde_json::json!({})) })
+        }
+        fn disconnect(&mut self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+            self.disconnected
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+        fn set_request_timeout_ms(&mut self, _ms: u32) {}
+        fn alive_receiver(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+            None
+        }
+    }
+
+    async fn discovery_fixture(
+        connector: DiscoveryConnector,
+    ) -> (
+        std::path::PathBuf,
+        Arc<Database>,
+        Arc<ServerManager>,
+        String,
+    ) {
+        let dir = temp_data_dir(&format!("discovery-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, manager) = build_manager_with_fake_connector(&dir, Arc::new(connector));
+        let id = uuid::Uuid::new_v4().to_string();
+        insert_stdio_server(&db, &id, "discovery", "unused".into(), false, 0);
+        manager.load_from_db().await;
+        (dir, db, manager, id)
+    }
+
+    fn discovery_connector() -> DiscoveryConnector {
+        DiscoveryConnector {
+            gate: None,
+            disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            fail_refresh: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    async fn refresh_response(
+        state: Arc<crate::sidecar::http::AppState>,
+        id: &str,
+    ) -> (axum::http::StatusCode, Value) {
+        use tower::ServiceExt;
+        let response = crate::sidecar::http::routes::servers::router()
+            .with_state(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/servers/{id}/tools/refresh"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn discovery_refresh_http_errors_preserve_the_running_catalog() {
+        let connector = discovery_connector();
+        let fail_refresh = connector.fail_refresh.clone();
+        let (dir, db, manager, id) = discovery_fixture(connector).await;
+        let state = Arc::new(crate::sidecar::http::AppState::new(
+            db.clone(),
+            "test-token".into(),
+            "test".into(),
+            19323,
+            manager.event_bus.clone(),
+            manager.clone(),
+        ));
+        for (target, status, code) in [
+            ("missing", axum::http::StatusCode::NOT_FOUND, "NOT_FOUND"),
+            (
+                id.as_str(),
+                axum::http::StatusCode::CONFLICT,
+                "SERVER_NOT_RUNNING",
+            ),
+        ] {
+            let (actual_status, body) = refresh_response(state.clone(), target).await;
+            assert_eq!(actual_status, status);
+            assert_eq!(body["error"]["code"], code);
+        }
+        manager.start_server(&id).await.unwrap();
+        let mut events = manager.event_bus.subscribe();
+        fail_refresh.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (status, body) = refresh_response(state.clone(), &id).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error"]["code"], "TOOL_DISCOVERY_FAILED");
+        assert_eq!(
+            body["error"]["message"],
+            "Failed to refresh tools from the server."
+        );
+        fail_refresh.store(false, std::sync::atomic::Ordering::SeqCst);
+        db.exec("CREATE TRIGGER fail_tools BEFORE INSERT ON tool_discoveries BEGIN SELECT RAISE(ABORT, 'tool storage failed'); END;").unwrap();
+        let (status, body) = refresh_response(state.clone(), &id).await;
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["error"]["code"], "INTERNAL_ERROR");
+        assert_eq!(body["error"]["message"], "Failed to save discovered tools.");
+        assert_eq!(manager.get_server(&id).await.unwrap().status, "running");
+        assert_eq!(
+            ToolDiscoveryRepository::new(&db)
+                .find_by_server_id(&id)
+                .unwrap()[0]
+                .tool_name,
+            "initial"
+        );
+        assert!(events.try_recv().is_err());
+        db.exec("DROP TRIGGER fail_tools").unwrap();
+        let (status, body) = refresh_response(state, &id).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body, serde_json::json!({"tools": 1}));
+        assert!(matches!(events.try_recv(), Ok(Evt::ServerTools { .. })));
+        manager.stop_server(&id).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn discovery_storage_failure_disconnects_start_and_never_announces_tools() {
+        let connector = discovery_connector();
+        let disconnected = connector.disconnected.clone();
+        let (dir, db, manager, id) = discovery_fixture(connector).await;
+        db.exec("CREATE TRIGGER fail_tools BEFORE INSERT ON tool_discoveries BEGIN SELECT RAISE(ABORT, 'tool storage failed'); END;").unwrap();
+        let mut events = manager.event_bus.subscribe();
+        assert!(manager.start_server(&id).await.is_err());
+        assert!(disconnected.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(manager.get_server(&id).await.unwrap().status, "error");
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, Evt::ServerTools { .. }));
+            assert!(!matches!(event, Evt::ServerStatus { status, .. } if status == "running"));
+        }
+        assert!(ToolDiscoveryRepository::new(&db)
+            .find_by_server_id(&id)
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn discovery_refresh_failure_preserves_running_session_and_previous_tools() {
+        let (dir, db, manager, id) = discovery_fixture(discovery_connector()).await;
+        manager.start_server(&id).await.unwrap();
+        db.exec("CREATE TRIGGER fail_tools BEFORE INSERT ON tool_discoveries BEGIN SELECT RAISE(ABORT, 'tool storage failed'); END;").unwrap();
+        let mut events = manager.event_bus.subscribe();
+        assert!(matches!(
+            manager.refresh_server_tools(&id).await,
+            Err(ToolRefreshError::Storage(_))
+        ));
+        assert_eq!(manager.get_server(&id).await.unwrap().status, "running");
+        assert_eq!(
+            ToolDiscoveryRepository::new(&db)
+                .find_by_server_id(&id)
+                .unwrap()[0]
+                .tool_name,
+            "initial"
+        );
+        assert!(events.try_recv().is_err());
+        db.exec("DROP TRIGGER fail_tools").unwrap();
+        assert_eq!(manager.refresh_server_tools(&id).await.unwrap(), 1);
+        assert!(matches!(events.try_recv(), Ok(Evt::ServerTools { .. })));
+        assert_eq!(
+            ToolDiscoveryRepository::new(&db)
+                .find_by_server_id(&id)
+                .unwrap()[0]
+                .tool_name,
+            "refreshed-1"
+        );
+        manager.stop_server(&id).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn discovery_refresh_discards_results_after_stop_or_restart() {
+        for restart in [false, true] {
+            let started = Arc::new(tokio::sync::Notify::new());
+            let finish = Arc::new(tokio::sync::Notify::new());
+            let mut connector = discovery_connector();
+            connector.gate = Some((started.clone(), finish.clone()));
+            let (dir, db, manager, id) = discovery_fixture(connector).await;
+            manager.start_server(&id).await.unwrap();
+            let state = Arc::new(crate::sidecar::http::AppState::new(
+                db.clone(),
+                "test-token".into(),
+                "test".into(),
+                19323,
+                manager.event_bus.clone(),
+                manager.clone(),
+            ));
+            let refresh = tokio::spawn({
+                let id = id.clone();
+                async move { refresh_response(state, &id).await }
+            });
+            started.notified().await;
+            let stop = manager.stop_server(&id);
+            tokio::pin!(stop);
+            assert!(futures::poll!(&mut stop).is_pending());
+            if restart {
+                manager.start_server(&id).await.unwrap();
+            }
+            let mut events = manager.event_bus.subscribe();
+            finish.notify_one();
+            let (status, body) = refresh.await.unwrap();
+            assert_eq!(status, axum::http::StatusCode::CONFLICT);
+            assert_eq!(body["error"]["code"], "SERVER_CHANGED");
+            stop.await.unwrap();
+            assert_eq!(
+                ToolDiscoveryRepository::new(&db)
+                    .find_by_server_id(&id)
+                    .unwrap()[0]
+                    .tool_name,
+                "initial"
+            );
+            while let Ok(event) = events.try_recv() {
+                assert!(!matches!(event, Evt::ServerTools { .. }));
+            }
+            if restart {
+                manager.stop_server(&id).await.unwrap();
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_refreshes_commit_in_session_request_order() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let mut connector = discovery_connector();
+        connector.gate = Some((started.clone(), finish.clone()));
+        let calls = connector.calls.clone();
+        let (dir, db, manager, id) = discovery_fixture(connector).await;
+        manager.start_server(&id).await.unwrap();
+        let first = tokio::spawn({
+            let manager = manager.clone();
+            let id = id.clone();
+            async move { manager.refresh_server_tools(&id).await }
+        });
+        started.notified().await;
+        let second = manager.refresh_server_tools(&id);
+        tokio::pin!(second);
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        finish.notify_one();
+        first.await.unwrap().unwrap();
+        second.await.unwrap();
+        assert_eq!(
+            ToolDiscoveryRepository::new(&db)
+                .find_by_server_id(&id)
+                .unwrap()[0]
+                .tool_name,
+            "refreshed-1"
+        );
+        manager.stop_server(&id).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn exposure_fixture() -> (
+        std::path::PathBuf,
+        Arc<crate::sidecar::http::AppState>,
+        String,
+        String,
+    ) {
+        let (dir, db, manager, id) = discovery_fixture(discovery_connector()).await;
+        settings::init_settings(&db, &dir).unwrap();
+        let profiles = ProfileRepository::new(&db);
+        let profile_id = profiles.find_active_id().unwrap().unwrap();
+        profiles
+            .assign_to_active_profile(std::slice::from_ref(&id))
+            .unwrap();
+        manager.start_server(&id).await.unwrap();
+        let state = Arc::new(crate::sidecar::http::AppState::new(
+            db,
+            "test-token".into(),
+            "test".into(),
+            19323,
+            manager.event_bus.clone(),
+            manager,
+        ));
+        (dir, state, id, profile_id)
+    }
+
+    async fn exposure_request(
+        state: Arc<crate::sidecar::http::AppState>,
+        method: &str,
+        params: Option<Value>,
+    ) -> Value {
+        crate::sidecar::mcp::server::handle_request(
+            crate::sidecar::mcp::jsonrpc::Id::Number(1),
+            method,
+            params,
+            state,
+            Some("snapshot-test"),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn exposure_empty_curated_profile_keeps_meta_tools() {
+        use crate::sidecar::db::profile_repo::ProfileUpdate;
+        let (dir, state, id, _) = exposure_fixture().await;
+        let profiles = ProfileRepository::new(&state.db);
+        let empty = profiles.create("Empty").unwrap();
+        profiles
+            .update(
+                &empty.id,
+                ProfileUpdate {
+                    exposure_mode: Some("curated"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        profiles.activate(&empty.id).unwrap();
+        for with_empty_server in [false, true] {
+            if with_empty_server {
+                ToolDiscoveryRepository::new(&state.db)
+                    .delete_by_server_id(&id)
+                    .unwrap();
+                profiles
+                    .upsert_profile_server(&empty.id, &id, Some(true), None)
+                    .unwrap();
+            }
+            let result = exposure_request(state.clone(), "tools/list", None).await;
+            let names: Vec<_> = result["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, vec!["moor_search_tools", "moor_call_tool"]);
+        }
+        state.server_manager.stop_server(&id).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn exposure_list_uses_one_profile_mode_and_tool_snapshot() {
+        use crate::sidecar::db::profile_repo::ProfileUpdate;
+        let (dir, state, id, old_id) = exposure_fixture().await;
+        let profiles = ProfileRepository::new(&state.db);
+        profiles
+            .update(
+                &old_id,
+                ProfileUpdate {
+                    exposure_mode: Some("curated"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let next = profiles.create("Next").unwrap();
+        profiles
+            .upsert_profile_server(&next.id, &id, Some(true), None)
+            .unwrap();
+        let slots = state.server_manager.slots.lock().await;
+        let pending = exposure_request(state.clone(), "tools/list", None);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        profiles
+            .update(
+                &old_id,
+                ProfileUpdate {
+                    exposure_mode: Some("direct"),
+                    risk_policy: Some("block_destructive"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        profiles.activate(&next.id).unwrap();
+        drop(slots);
+        let old = pending.await;
+        let names: Vec<_> = old["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["moor_search_tools", "moor_call_tool"]);
+        let next_result = exposure_request(state.clone(), "tools/list", None).await;
+        assert_eq!(next_result["result"]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            next_result["result"]["tools"][0]["name"],
+            "discovery__initial"
+        );
+        state.server_manager.stop_server(&id).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn exposure_search_and_call_keep_the_captured_profile_for_audit() {
+        use crate::sidecar::db::audit_log_repo::AuditLogRepository;
+        for name in ["moor_search_tools", "discovery__initial", "moor_call_tool"] {
+            let (dir, state, id, old_id) = exposure_fixture().await;
+            let profiles = ProfileRepository::new(&state.db);
+            let next = profiles.create("Next").unwrap();
+            let params = if name == "moor_call_tool" {
+                serde_json::json!({"name": name, "arguments": {"name": "discovery__initial"}})
+            } else {
+                serde_json::json!({"name": name, "arguments": {}})
+            };
+            let slots = state.server_manager.slots.lock().await;
+            let pending = exposure_request(state.clone(), "tools/call", Some(params.clone()));
+            tokio::pin!(pending);
+            assert!(futures::poll!(&mut pending).is_pending());
+            profiles
+                .upsert_profile_server(&old_id, &id, Some(true), Some(&vec!["initial".into()]))
+                .unwrap();
+            profiles.activate(&next.id).unwrap();
+            drop(slots);
+            let result = pending.await;
+            assert!(
+                result.get("error").is_none(),
+                "captured call failed: {result}"
+            );
+            if name == "moor_search_tools" {
+                let payload: Value =
+                    serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap())
+                        .unwrap();
+                assert_eq!(payload["tools"][0]["name"], "discovery__initial");
+            }
+            let logs = AuditLogRepository::new(&state.db)
+                .query_logs(None, None, None, None, None, None)
+                .unwrap();
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].profile_id.as_deref(), Some(old_id.as_str()));
+            let next_result = exposure_request(state.clone(), "tools/call", Some(params)).await;
+            if name == "moor_search_tools" {
+                let payload: Value = serde_json::from_str(
+                    next_result["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap(),
+                )
+                .unwrap();
+                assert!(payload["tools"].as_array().unwrap().is_empty());
+            } else {
+                assert!(next_result.get("error").is_some());
+            }
+            state.server_manager.stop_server(&id).await.unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn exposure_without_active_profile_does_not_adopt_a_later_activation() {
+        use crate::sidecar::db::audit_log_repo::AuditLogRepository;
+        let (dir, state, id, profile_id) = exposure_fixture().await;
+        state.db.exec("UPDATE profiles SET is_active = 0").unwrap();
+        let slots = state.server_manager.slots.lock().await;
+        let list = exposure_request(state.clone(), "tools/list", None);
+        let search = exposure_request(
+            state.clone(),
+            "tools/call",
+            Some(serde_json::json!({"name": "moor_search_tools", "arguments": {}})),
+        );
+        tokio::pin!(list, search);
+        assert!(futures::poll!(&mut list).is_pending());
+        assert!(futures::poll!(&mut search).is_pending());
+        ProfileRepository::new(&state.db)
+            .activate(&profile_id)
+            .unwrap();
+        drop(slots);
+        assert!(list.await["result"]["tools"].as_array().unwrap().is_empty());
+        let result = search.await;
+        let payload: Value =
+            serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(payload["tools"].as_array().unwrap().is_empty());
+        let logs = AuditLogRepository::new(&state.db)
+            .query_logs(None, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].profile_id.is_none());
+        assert_eq!(
+            exposure_request(state.clone(), "tools/list", None).await["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        state.server_manager.stop_server(&id).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn exposure_storage_errors_are_protocol_errors_not_empty_results() {
+        let (dir, state, id, _) = exposure_fixture().await;
+        state
+            .db
+            .exec("ALTER TABLE tool_discoveries RENAME TO unavailable_tools")
+            .unwrap();
+        for (method, params) in [
+            ("tools/list", None),
+            (
+                "tools/call",
+                Some(serde_json::json!({"name": "moor_search_tools"})),
+            ),
+            (
+                "tools/call",
+                Some(serde_json::json!({"name": "discovery__initial"})),
+            ),
+            (
+                "tools/call",
+                Some(
+                    serde_json::json!({"name": "moor_call_tool", "arguments": {"name": "discovery__initial"}}),
+                ),
+            ),
+        ] {
+            let result = exposure_request(state.clone(), method, params).await;
+            assert_eq!(
+                result["error"]["code"],
+                crate::sidecar::mcp::jsonrpc::INTERNAL_ERROR
+            );
+            assert_eq!(result["error"]["message"], "Unable to read tool exposure");
+            assert!(result.get("result").is_none());
+        }
+        state.server_manager.stop_server(&id).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

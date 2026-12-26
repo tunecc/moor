@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 use tauri::{Manager, RunEvent, State};
@@ -54,6 +54,29 @@ struct MoorInner {
     db: Arc<sidecar::db::Database>,
     minimize_to_tray: AtomicBool,
     hide_dock_icon_on_close: AtomicBool,
+    lightweight_mode: AtomicBool,
+    window_restore_in_progress: AtomicBool,
+    tray_locale: Mutex<String>,
+}
+
+impl MoorInner {
+    fn new(
+        port: u16,
+        api_token: String,
+        db: Arc<sidecar::db::Database>,
+        settings: &sidecar::services::settings::Settings,
+    ) -> Self {
+        Self {
+            port,
+            api_token,
+            db,
+            minimize_to_tray: AtomicBool::new(settings.general.minimize_to_tray_on_close),
+            hide_dock_icon_on_close: AtomicBool::new(settings.general.hide_dock_icon_on_close),
+            lightweight_mode: AtomicBool::new(false),
+            window_restore_in_progress: AtomicBool::new(false),
+            tray_locale: Mutex::new(settings.appearance.locale.clone()),
+        }
+    }
 }
 
 impl MoorState {
@@ -82,11 +105,95 @@ impl MoorState {
             .hide_dock_icon_on_close
             .store(value, Ordering::SeqCst);
     }
+
+    fn get_lightweight_mode(&self) -> bool {
+        self.inner.lightweight_mode.load(Ordering::SeqCst)
+    }
+
+    fn set_lightweight_mode(&self, value: bool) {
+        self.inner.lightweight_mode.store(value, Ordering::SeqCst);
+    }
+
+    fn try_start_window_restore(&self) -> bool {
+        self.inner
+            .window_restore_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    fn finish_window_restore(&self) {
+        self.inner
+            .window_restore_in_progress
+            .store(false, Ordering::SeqCst);
+    }
+
+    fn should_prevent_automatic_exit(&self) -> bool {
+        self.get_lightweight_mode() || self.inner.window_restore_in_progress.load(Ordering::SeqCst)
+    }
+
+    fn get_tray_locale(&self) -> String {
+        self.inner
+            .tray_locale
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn set_tray_locale(&self, value: &str) {
+        let mut locale = self
+            .inner
+            .tray_locale
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *locale = value.to_string();
+    }
 }
 
 #[tauri::command]
 fn get_sidecar_info(state: State<'_, MoorState>) -> Result<SidecarInfo, String> {
     Ok(state.info())
+}
+
+#[tauri::command]
+fn get_server_log_path(app: tauri::AppHandle, server_id: String) -> Result<String, String> {
+    // 白名单校验防路径拼接逃逸;server id 为 UUID,合法字符仅 [A-Za-z0-9_-]。
+    let valid = !server_id.is_empty()
+        && server_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid {
+        return Err("Invalid server id".to_string());
+    }
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(
+        sidecar::services::server_log::log_path(&data_dir.join("logs"), &server_id)
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+#[tauri::command]
+async fn open_server_log(app: tauri::AppHandle, server_id: String) -> Result<(), String> {
+    let log_path = PathBuf::from(get_server_log_path(app.clone(), server_id)?);
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_shell::ShellExt;
+
+        let logs_dir = log_path
+            .parent()
+            .ok_or("Invalid log path")?
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let log_path = log_path.canonicalize().map_err(|error| error.to_string())?;
+        if !log_path.starts_with(logs_dir) || !log_path.is_file() {
+            return Err("Invalid server log file".to_string());
+        }
+        // 复用现有插件，仅打开校验后的日志，避免扩大 WebView 的 shell 权限。
+        #[allow(deprecated)]
+        let result = app.shell().open(log_path.to_string_lossy(), None);
+        result.map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn apply_autostart_setting(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
@@ -105,14 +212,77 @@ fn apply_autostart_setting(app: &tauri::AppHandle, enabled: bool) -> Result<(), 
     }
 }
 
+fn set_lightweight_mode(app: &tauri::AppHandle, value: bool) {
+    app.state::<MoorState>().set_lightweight_mode(value);
+    crate::tray::refresh(app);
+}
+
 pub(crate) fn show_main_window(app: &tauri::AppHandle) {
     #[cfg(target_os = "macos")]
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
 
+    let state = app.state::<MoorState>();
+    set_lightweight_mode(app, false);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.set_focus();
+        return;
     }
+
+    if !state.try_start_window_restore() {
+        return;
+    }
+
+    let app = app.clone();
+    // Windows 在同步菜单事件处理器中直接建窗可能死锁。
+    std::thread::spawn(move || {
+        let result = app
+            .config()
+            .app
+            .windows
+            .iter()
+            .find(|config| config.label == "main")
+            .cloned()
+            .ok_or_else(|| "Main window config missing".to_string())
+            .and_then(|config| {
+                tauri::WebviewWindowBuilder::from_config(&app, &config)
+                    .map_err(|error| error.to_string())?
+                    .build()
+                    .map_err(|error| error.to_string())
+            });
+        let state = app.state::<MoorState>();
+        match result {
+            Ok(window) => {
+                if state.get_lightweight_mode() {
+                    if let Err(error) = window.destroy() {
+                        eprintln!("Failed to destroy restored window: {error}");
+                    }
+                } else {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+            Err(error) => {
+                eprintln!("Failed to restore main window: {error}");
+                set_lightweight_mode(&app, true);
+            }
+        }
+        state.finish_window_restore();
+    });
+}
+
+/// Switch to lightweight mode: the main window is destroyed to free memory while
+/// the gateway keeps running. "Show Window" (or unchecking the tray item) restores it.
+pub(crate) fn enter_lightweight_mode(app: &tauri::AppHandle) {
+    set_lightweight_mode(app, true);
+    if let Some(window) = app.get_webview_window("main") {
+        if let Err(error) = window.destroy() {
+            eprintln!("Failed to enter lightweight mode: {error}");
+            set_lightweight_mode(app, false);
+            return;
+        }
+    }
+    hide_dock_icon_when_configured(app);
 }
 
 /// Hide the main window and, when the "Hide Dock Icon on Close" setting is
@@ -123,6 +293,15 @@ pub(crate) fn hide_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
     }
+    hide_dock_icon_when_configured(app);
+}
+
+/// Hide the macOS Dock icon when "Hide Dock Icon on Close" is on. This uses
+/// `set_activation_policy(Accessory)` instead of `set_dock_visibility`: the
+/// latter is debounced for 1s inside tao and does not reliably remove the
+/// Dock icon. Every path that takes the window away (close button, tray
+/// toggle, lightweight mode) goes through here.
+fn hide_dock_icon_when_configured(app: &tauri::AppHandle) {
     let hide_dock = app
         .try_state::<MoorState>()
         .map(|state| state.get_hide_dock_icon_on_close())
@@ -156,8 +335,33 @@ fn sync_runtime_settings_from_db(
 }
 
 #[tauri::command]
-fn sync_runtime_settings(state: State<'_, MoorState>) -> Result<(), String> {
-    sync_runtime_settings_from_db(&state, state.inner.db.as_ref())
+fn sync_runtime_settings(
+    app: tauri::AppHandle,
+    state: State<'_, MoorState>,
+    locale: Option<String>,
+) -> Result<(), String> {
+    sync_runtime_settings_from_db(&state, state.inner.db.as_ref())?;
+    if let Some(locale) = locale {
+        if locale != "en" && locale != "zh-CN" {
+            return Err("Invalid locale".to_string());
+        }
+        let title = localized_app_title(locale == "zh-CN");
+        state.set_tray_locale(&locale);
+        if let Some(window) = app.get_webview_window("main") {
+            window.set_title(title).map_err(|error| error.to_string())?;
+        }
+        // 菜单和提示按新语言重建；托盘尚未创建时是空操作。
+        crate::tray::refresh(&app);
+    }
+    Ok(())
+}
+
+fn localized_app_title(chinese: bool) -> &'static str {
+    if chinese {
+        "Moor - MCP 管理器"
+    } else {
+        "Moor - MCP Manager"
+    }
 }
 
 #[tauri::command]
@@ -165,9 +369,26 @@ fn apply_login_autostart_setting(app: tauri::AppHandle, enabled: bool) -> Result
     apply_autostart_setting(&app, enabled)
 }
 
+// SO_REUSEADDR lets the gateway rebind its configured port after a quick restart;
+// without it Windows rejects the bind while old connections sit in TIME_WAIT (#59).
+fn bind_listener(host: &str, port: u16) -> Result<std::net::TcpListener, std::io::Error> {
+    let addr: std::net::SocketAddr = format!("{host}:{port}")
+        .parse()
+        .map_err(std::io::Error::other)?;
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(128)?;
+    Ok(socket.into())
+}
+
 fn find_available_port(host: &str, start: u16, max: u16) -> Result<u16, String> {
     for port in start..=max {
-        if std::net::TcpListener::bind((host, port)).is_ok() {
+        if bind_listener(host, port).is_ok() {
             return Ok(port);
         }
     }
@@ -218,6 +439,8 @@ pub fn run() {
         ))
         .invoke_handler(tauri::generate_handler![
             get_sidecar_info,
+            get_server_log_path,
+            open_server_log,
             sync_runtime_settings,
             apply_login_autostart_setting,
         ])
@@ -269,7 +492,12 @@ pub fn run() {
             // Find available port
             let api_token = generate_api_token()?;
             let max_port = configured_port.saturating_add(10);
-            let port = find_available_port("127.0.0.1", configured_port, max_port)
+            let host = if settings.advanced.allow_lan_mcp_access {
+                "0.0.0.0"
+            } else {
+                "127.0.0.1"
+            };
+            let port = find_available_port(host, configured_port, max_port)
                 .map_err(|e| format!("Failed to find available port: {e}"))?;
 
             // Write port file for external tool discovery
@@ -281,10 +509,13 @@ pub fn run() {
             // Build app state and start in-process HTTP server
             let db_arc = Arc::new(db);
             let event_bus = Arc::new(sidecar::services::event_bus::EventBus::new(256));
-            let server_manager = Arc::new(sidecar::services::server_manager::ServerManager::new(
-                db_arc.clone(),
-                event_bus.clone(),
-            ));
+            let server_manager = Arc::new(
+                sidecar::services::server_manager::ServerManager::new(
+                    db_arc.clone(),
+                    event_bus.clone(),
+                )
+                .with_logs_dir(data_dir.join("logs")),
+            );
             let app_state = Arc::new(sidecar::http::AppState::new(
                 db_arc.clone(),
                 api_token.clone(),
@@ -295,18 +526,12 @@ pub fn run() {
             ));
 
             let state = MoorState {
-                inner: Arc::new(MoorInner {
-                    port,
-                    api_token,
-                    db: db_arc.clone(),
-                    minimize_to_tray: AtomicBool::new(minimize_to_tray),
-                    hide_dock_icon_on_close: AtomicBool::new(hide_dock_icon_on_close),
-                }),
+                inner: Arc::new(MoorInner::new(port, api_token, db_arc.clone(), &settings)),
             };
             app.manage(state);
 
             // Spawn axum server
-            let host = "127.0.0.1".to_string();
+            let host = host.to_string();
             let sm = server_manager.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = sidecar::http::start_server(app_state, &host, port).await {
@@ -317,6 +542,8 @@ pub fn run() {
             // Load servers and start auto-start servers
             let start_auto_start_servers = should_start_auto_start_servers_on_launch(&settings);
             tauri::async_runtime::spawn(async move {
+                // 探活任务必须在 Tokio 上下文中启动，Tauri 主线程没有运行时。
+                sm.spawn_health_checker();
                 sm.load_from_db().await;
                 if start_auto_start_servers {
                     sm.start_auto_start_servers().await;
@@ -344,8 +571,17 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| match event {
-            RunEvent::Exit | RunEvent::ExitRequested { .. } => {
+            RunEvent::Exit => {
                 // Server will be dropped automatically when the process exits
+            }
+            RunEvent::ExitRequested { code, api, .. } => {
+                if code.is_none()
+                    && app_handle
+                        .state::<MoorState>()
+                        .should_prevent_automatic_exit()
+                {
+                    api.prevent_exit();
+                }
             }
             #[cfg(target_os = "macos")]
             RunEvent::Reopen {
@@ -399,18 +635,16 @@ mod tests {
 
     #[test]
     fn updates_minimize_to_tray_runtime_state() {
-        let db = Arc::new(
-            sidecar::db::Database::open(std::path::Path::new(":memory:"))
-                .expect("failed to open temp db"),
-        );
         let state = MoorState {
-            inner: Arc::new(MoorInner {
-                port: 9223,
-                api_token: "token".to_string(),
-                db: db.clone(),
-                minimize_to_tray: AtomicBool::new(true),
-                hide_dock_icon_on_close: AtomicBool::new(false),
-            }),
+            inner: Arc::new(MoorInner::new(
+                9223,
+                "token".to_string(),
+                Arc::new(
+                    sidecar::db::Database::open(std::path::Path::new(":memory:"))
+                        .expect("failed to open temp db"),
+                ),
+                &sidecar::services::settings::default_settings(),
+            )),
         };
         state.set_minimize_to_tray(false);
         assert!(!state.get_minimize_to_tray());
@@ -441,15 +675,13 @@ mod tests {
         )
         .expect("settings update should succeed");
 
-        let db = Arc::new(db);
         let state = MoorState {
-            inner: Arc::new(MoorInner {
-                port: 9223,
-                api_token: "token".to_string(),
-                db: db.clone(),
-                minimize_to_tray: AtomicBool::new(true),
-                hide_dock_icon_on_close: AtomicBool::new(false),
-            }),
+            inner: Arc::new(MoorInner::new(
+                9223,
+                "token".to_string(),
+                Arc::new(db),
+                &sidecar::services::settings::default_settings(),
+            )),
         };
 
         sync_runtime_settings_from_db(&state, state.inner.db.as_ref())

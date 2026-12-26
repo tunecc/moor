@@ -1,6 +1,17 @@
+import { ErrorBanner } from "@/components/shared/ErrorBanner";
+import { ServerHealth } from "@/components/servers/ServerHealth";
+import { ServerAuthorization } from "@/components/servers/ServerAuthorization";
+import { useTranslation } from "@/contexts/LocaleContext";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Switch } from "@/components/ui/switch";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
@@ -11,16 +22,26 @@ import { EmptyState } from "@/components/shared/EmptyState";
 import { KeyValueTable } from "@/components/shared/KeyValueTable";
 import { KeyValueEditor } from "@/components/shared/KeyValueEditor";
 import { CopyButton } from "@/components/shared/CopyButton";
+import { OpenLogButton } from "@/components/servers/OpenLogButton";
 import { UnsavedChangesDialog } from "@/components/shared/UnsavedChangesDialog";
 import { ToolCategoryBadge } from "@/components/shared/ToolCategoryBadge";
 import { useParams, useNavigate } from "react-router-dom";
 import { ArrowLeft, Play, Square, RefreshCw, Terminal, Pencil, X, Check } from "lucide-react";
+import { useProfileGovernance } from "@/hooks/useProfileGovernance";
 import { useProfiles } from "@/hooks/useProfiles";
-import { useServerActions, useServer, useServerTools } from "@/hooks/useServers";
+import {
+  useServerActions,
+  useServerActionsState,
+  useServer,
+  useServerTools,
+  useUpdateToolRisk,
+  useRefreshServerTools,
+} from "@/hooks/useServers";
 import { useEditSession } from "@/hooks/useEditSession";
 import { findDuplicateHeaderKeys, type EditForm } from "@/lib/server-form";
+import { resolveDisplayStatus } from "@/lib/server-status";
 import { cn } from "@/lib/utils";
-import type { ConnectionType } from "@moor/types";
+import type { ConnectionType, RiskLevel } from "@moor/types";
 
 interface ServerEditFieldsProps {
   form: EditForm;
@@ -29,36 +50,39 @@ interface ServerEditFieldsProps {
 }
 
 export function ServerEditFields({ form, connectionType, onChange }: ServerEditFieldsProps) {
+  const { t } = useTranslation();
   return (
     <>
       <div className="grid grid-cols-2 gap-4">
         <div className="space-y-1.5">
-          <Label>Name</Label>
+          <Label>{t("Name")}</Label>
           <Input value={form.name} onChange={(e) => onChange({ ...form, name: e.target.value })} />
         </div>
         <div className="space-y-1.5">
-          <Label>Connection Type</Label>
+          <Label>{t("Connection Type")}</Label>
           <Input
             value={connectionType}
             readOnly
             aria-disabled="true"
             className="capitalize bg-surface-300/50 cursor-not-allowed"
           />
-          <p className="text-[11px] text-[var(--fg-40)]">Type cannot be changed after creation.</p>
+          <p className="text-[11px] text-[var(--fg-40)]">
+            {t("Type cannot be changed after creation.")}
+          </p>
         </div>
       </div>
       {connectionType === "stdio" ? (
         <>
           <div className="space-y-1.5">
-            <Label>Command</Label>
+            <Label>{t("Command")}</Label>
             <Input
-              placeholder="e.g., npx -y @modelcontextprotocol/server-github"
+              placeholder={t("e.g., npx -y @modelcontextprotocol/server-github")}
               value={form.command}
               onChange={(e) => onChange({ ...form, command: e.target.value })}
             />
           </div>
           <div className="space-y-1.5">
-            <Label>Arguments (one per line)</Label>
+            <Label>{t("Arguments (one per line)")}</Label>
             <Textarea
               placeholder={"-y\n@modelcontextprotocol/server-github"}
               value={form.args}
@@ -67,9 +91,9 @@ export function ServerEditFields({ form, connectionType, onChange }: ServerEditF
             />
           </div>
           <div className="space-y-1.5">
-            <Label>Working Directory</Label>
+            <Label>{t("Working Directory")}</Label>
             <Input
-              placeholder="e.g., /path/to/project"
+              placeholder={t("e.g., /path/to/project")}
               value={form.workingDir}
               onChange={(e) => onChange({ ...form, workingDir: e.target.value })}
             />
@@ -78,20 +102,20 @@ export function ServerEditFields({ form, connectionType, onChange }: ServerEditF
       ) : (
         <>
           <div className="space-y-1.5">
-            <Label>URL</Label>
+            <Label>{t("URL")}</Label>
             <Input
-              placeholder="e.g., http://localhost:3000/mcp"
+              placeholder={t("e.g., http://localhost:3000/mcp")}
               value={form.url}
               onChange={(e) => onChange({ ...form, url: e.target.value })}
             />
           </div>
           <div className="space-y-1.5">
-            <Label>HTTP Headers</Label>
+            <Label>{t("HTTP Headers")}</Label>
             <KeyValueEditor
               entries={form.headers}
               onChange={(headers) => onChange({ ...form, headers })}
               duplicateKeyFinder={findDuplicateHeaderKeys}
-              keyLabel="Header"
+              keyLabel={t("Header")}
               keyPlaceholder="Authorization"
               valuePlaceholder="Bearer {env:MCP_TOKEN}"
             />
@@ -99,13 +123,13 @@ export function ServerEditFields({ form, connectionType, onChange }: ServerEditF
         </>
       )}
       <div className="space-y-1.5">
-        <Label>Environment Variables</Label>
+        <Label>{t("Environment Variables")}</Label>
         <KeyValueEditor
           entries={form.env}
           onChange={(env) => onChange({ ...form, env })}
-          keyLabel="Variable"
+          keyLabel={t("Variable")}
           keyPlaceholder="API_KEY"
-          valuePlaceholder="your-api-key"
+          valuePlaceholder={t("your-api-key")}
         />
       </div>
     </>
@@ -113,14 +137,23 @@ export function ServerEditFields({ form, connectionType, onChange }: ServerEditF
 }
 
 export function ServerDetail() {
+  const { t } = useTranslation();
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { startServer, stopServer, updateServer } = useServerActions();
-  const { profiles, updateProfileServer } = useProfiles();
+  const { serverActions, setServerAction, clearServerAction } = useServerActionsState();
+  const { startServer, stopServer, updateServer } = useServerActions({
+    setServerAction,
+    clearServerAction,
+  });
+  const { profiles } = useProfiles();
   const activeProfile = profiles.find((profile) => profile.isActive);
 
+  const { setTools, busy: governanceBusy } = useProfileGovernance(activeProfile?.id);
+
   const { server, isLoading: loading } = useServer(id);
-  const { tools, refresh: refreshTools } = useServerTools(id, activeProfile?.id);
+  const { tools } = useServerTools(id, activeProfile?.id);
+  const updateToolRisk = useUpdateToolRisk(id);
+  const refreshTools = useRefreshServerTools(id);
 
   const {
     isEditing,
@@ -142,13 +175,15 @@ export function ServerDetail() {
   } = useEditSession({ server, serverId: id, updateServer });
 
   if (loading || !server?.id) {
-    return <PageLoading message="Loading server details..." />;
+    return <PageLoading message={t("Loading server details...")} />;
   }
+
+  const displayStatus = resolveDisplayStatus(server, serverActions[id ?? ""]);
 
   const handleDiscoverTools = async () => {
     if (server.status === "running") {
-      await stopServer(id!);
-      await startServer(id!);
+      // 重新发现不重启进程：重启会打断正在使用这个 Server 的 Agent。
+      await refreshTools();
     } else {
       await startServer(id!);
     }
@@ -156,20 +191,7 @@ export function ServerDetail() {
 
   const toggleTool = async (toolName: string, enabled: boolean) => {
     if (!activeProfile || !id) return;
-    const disabledTools = new Set(
-      tools.filter((tool) => tool.disabled).map((tool) => tool.toolName),
-    );
-    if (enabled) {
-      disabledTools.delete(toolName);
-    } else {
-      disabledTools.add(toolName);
-    }
-    await updateProfileServer({
-      profileId: activeProfile.id,
-      serverId: id,
-      updates: { disabledTools: Array.from(disabledTools) },
-    });
-    refreshTools();
+    await setTools([{ serverId: id, toolName }], enabled);
   };
 
   const toggleAutoStart = async (value: boolean) => {
@@ -198,9 +220,11 @@ export function ServerDetail() {
       />
       <UnsavedChangesDialog
         open={overwriteOpen}
-        title="Overwrite external changes?"
-        description="This server configuration changed while you were editing. Saving now will overwrite the latest saved configuration."
-        actionLabel="Overwrite changes"
+        title={t("Overwrite external changes?")}
+        description={t(
+          "This server configuration changed while you were editing. Saving now will overwrite the latest saved configuration.",
+        )}
+        actionLabel={t("Overwrite changes")}
         onCancel={() => setOverwriteOpen(false)}
         onConfirm={confirmOverwrite}
       />
@@ -215,9 +239,9 @@ export function ServerDetail() {
             <div
               className={cn(
                 "h-10 w-10 rounded-xl flex items-center justify-center border shrink-0",
-                server.status === "running"
+                displayStatus.status === "running"
                   ? "bg-success-muted/10 text-success-muted border-success-muted/20"
-                  : server.status === "error"
+                  : displayStatus.status === "error"
                     ? "bg-error-warm/10 text-error-warm border-error-warm/20"
                     : "bg-surface-300 text-[var(--fg-35)] border-[var(--fg-08)]",
               )}
@@ -229,7 +253,7 @@ export function ServerDetail() {
                 <h1 className="font-headline text-[22px] tracking-tight text-cursor-dark">
                   {server.name}
                 </h1>
-                <StatusBadge status={server.status} />
+                <StatusBadge status={displayStatus.status} />
               </div>
               <p className="font-mono text-[11px] text-[var(--fg-40)] mt-0.5 truncate">
                 {commandText || "No command configured"}
@@ -241,24 +265,28 @@ export function ServerDetail() {
           {isEditing ? (
             <>
               <Button variant="outline" onClick={requestCancelEdit}>
-                <X className="h-4 w-4 mr-2" /> Cancel
+                <X className="h-4 w-4 mr-2" />
+                {t("Cancel")}
               </Button>
               <Button onClick={() => void saveEdit()} disabled={!dirty || saving}>
-                <Check className="h-4 w-4 mr-2" /> {saving ? "Saving..." : "Save"}
+                <Check className="h-4 w-4 mr-2" /> {saving ? t("Saving...") : t("Save")}
               </Button>
             </>
           ) : (
             <>
               <Button variant="outline" onClick={enterEdit}>
-                <Pencil className="h-4 w-4 mr-2" /> Edit
+                <Pencil className="h-4 w-4 mr-2" />
+                {t("Edit")}
               </Button>
-              {server.status === "running" ? (
+              {displayStatus.status === "running" ? (
                 <Button variant="outline" onClick={() => stopServer(id!)}>
-                  <Square className="h-4 w-4 mr-2" /> Stop
+                  <Square className="h-4 w-4 mr-2" />
+                  {t("Stop")}
                 </Button>
               ) : (
                 <Button onClick={() => startServer(id!)}>
-                  <Play className="h-4 w-4 mr-2" /> Start
+                  <Play className="h-4 w-4 mr-2" />
+                  {t("Start")}
                 </Button>
               )}
             </>
@@ -267,9 +295,11 @@ export function ServerDetail() {
       </div>
 
       {/* Configuration */}
+      {server.connectionType === "http" && <ServerAuthorization serverId={server.id} />}
+      <ServerHealth serverId={server.id} running={server.status === "running"} />
       <Card>
         <CardHeader className="pb-3">
-          <CardTitle className="text-base">Configuration</CardTitle>
+          <CardTitle className="text-base">{t("Configuration")}</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
           {isEditing && editForm ? (
@@ -283,7 +313,7 @@ export function ServerDetail() {
               {commandText && (
                 <div>
                   <label className="font-headline text-xs text-[var(--fg-50)] mb-2 block uppercase tracking-wider">
-                    {server.connectionType === "stdio" ? "Command" : "URL"}
+                    {server.connectionType === "stdio" ? t("Command") : t("URL")}
                   </label>
                   <div className="bg-surface-inverted rounded-xl border border-[var(--fg-15)] p-4 relative group">
                     <pre className="font-mono text-xs text-text-inverted overflow-x-auto whitespace-pre-wrap pr-10">
@@ -300,7 +330,7 @@ export function ServerDetail() {
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <label className="font-headline text-xs text-[var(--fg-50)] mb-1.5 block">
-                    Connection Type
+                    {t("Connection Type")}
                   </label>
                   <Badge variant="outline" className="capitalize">
                     {server.connectionType}
@@ -309,10 +339,10 @@ export function ServerDetail() {
                 <div className="flex items-center justify-between">
                   <div>
                     <label className="font-headline text-xs text-[var(--fg-50)] mb-1.5 block">
-                      Auto Start
+                      {t("Auto Start")}
                     </label>
                     <p className="text-[11px] text-[var(--fg-40)]">
-                      Start automatically when Moor launches
+                      {t("Start automatically when Moor launches")}
                     </p>
                   </div>
                   <Switch
@@ -323,7 +353,7 @@ export function ServerDetail() {
                 {server.workingDir && (
                   <div className="col-span-2">
                     <label className="font-headline text-xs text-[var(--fg-50)] mb-1.5 block">
-                      Working Directory
+                      {t("Working Directory")}
                     </label>
                     <p className="font-mono text-xs text-[var(--fg-55)] bg-surface-300 rounded-lg px-3 py-2">
                       {server.workingDir}
@@ -335,7 +365,7 @@ export function ServerDetail() {
               {envEntries.length > 0 && (
                 <div>
                   <label className="font-headline text-xs text-[var(--fg-50)] mb-2 block">
-                    Environment Variables
+                    {t("Environment Variables")}
                   </label>
                   <KeyValueTable entries={envEntries} />
                 </div>
@@ -344,9 +374,9 @@ export function ServerDetail() {
               {headerEntries.length > 0 && (
                 <div>
                   <label className="font-headline text-xs text-[var(--fg-50)] mb-2 block">
-                    HTTP Headers
+                    {t("HTTP Headers")}
                   </label>
-                  <KeyValueTable entries={headerEntries} keyLabel="Header" />
+                  <KeyValueTable entries={headerEntries} keyLabel={t("Header")} />
                 </div>
               )}
             </>
@@ -354,8 +384,11 @@ export function ServerDetail() {
 
           {server.errorMessage && (
             <div className="rounded-xl bg-error-warm/8 border border-error-warm/20 p-4">
-              <label className="font-headline text-xs text-error-warm mb-1.5 block">Error</label>
-              <p className="font-mono text-xs text-error-warm">{server.errorMessage}</p>
+              <div className="mb-1.5 flex items-center justify-between">
+                <label className="font-headline text-xs text-error-warm block">{t("Error")}</label>
+                <OpenLogButton serverId={server.id} />
+              </div>
+              <ErrorBanner message={server.errorMessage} />
             </div>
           )}
         </CardContent>
@@ -366,11 +399,12 @@ export function ServerDetail() {
         <CardHeader className="pb-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <CardTitle className="text-base">Discovered Tools</CardTitle>
+              <CardTitle className="text-base">{t("Discovered Tools")}</CardTitle>
               <Badge variant="subtle">{tools.length}</Badge>
             </div>
             <Button variant="ghost" size="sm" onClick={handleDiscoverTools}>
-              <RefreshCw className="h-3.5 w-3.5 mr-1.5" /> Refresh
+              <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
+              {t("Refresh")}
             </Button>
           </div>
         </CardHeader>
@@ -378,7 +412,7 @@ export function ServerDetail() {
           {tools.length === 0 ? (
             <EmptyState
               icon={Terminal}
-              message="No tools discovered. Start the server to discover tools."
+              message={t("No tools discovered. Start the server to discover tools.")}
             />
           ) : (
             <div className="space-y-2">
@@ -405,11 +439,32 @@ export function ServerDetail() {
                       </p>
                     )}
                   </div>
-                  <Switch
-                    checked={!tool.disabled}
-                    disabled={!activeProfile}
-                    onCheckedChange={(v) => toggleTool(tool.toolName, v)}
-                  />
+                  <div className="flex items-center gap-2 shrink-0">
+                    <Select
+                      value={tool.riskLevel}
+                      onValueChange={(value) =>
+                        void updateToolRisk({
+                          toolName: tool.toolName,
+                          riskLevel: value as RiskLevel,
+                        })
+                      }
+                    >
+                      <SelectTrigger className="h-7 w-[104px] text-[11px]">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="safe">{t("Safe")}</SelectItem>
+                        <SelectItem value="write">{t("Write")}</SelectItem>
+                        <SelectItem value="destructive">{t("Destructive")}</SelectItem>
+                        <SelectItem value="unknown">{t("Unknown risk")}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <Switch
+                      checked={!tool.disabled}
+                      disabled={!activeProfile || governanceBusy}
+                      onCheckedChange={(v) => toggleTool(tool.toolName, v)}
+                    />
+                  </div>
                 </div>
               ))}
             </div>

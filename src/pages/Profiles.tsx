@@ -1,7 +1,15 @@
+import { useTranslation } from "@/contexts/LocaleContext";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent } from "@/components/ui/card";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { PageHeader } from "@/components/shared/PageHeader";
 import { useProfiles } from "@/hooks/useProfiles";
 import { Plus, Trash2, Check, Code, FlaskConical, User, Home } from "lucide-react";
@@ -32,28 +40,46 @@ const profileAccents = [
 ];
 
 export function Profiles() {
-  const { profiles, createProfile, activateProfile, deleteProfile } = useProfiles();
+  const { t } = useTranslation();
+  const { profiles, createProfile, activateProfile, deleteProfile, cloneProfile } = useProfiles();
   const [newName, setNewName] = useState("");
+  const [templateId, setTemplateId] = useState("");
   const [creating, setCreating] = useState(false);
   const navigate = useNavigate();
   const displayProfiles = getProfilesForDisplay(profiles);
 
-  const handleCreate = async () => {
-    if (!newName.trim()) return;
-    await createProfile(newName.trim());
+  const resetForm = () => {
     setNewName("");
+    setTemplateId("");
     setCreating(false);
+  };
+
+  const handleCreate = async () => {
+    const name = newName.trim();
+    if (!name) return;
+    try {
+      if (templateId && templateId !== "none") {
+        await cloneProfile({ sourceId: templateId, name });
+      } else {
+        await createProfile(name);
+      }
+    } catch {
+      // 失败提示由全局 MutationCache onError 兜底；保留表单输入便于重试
+      return;
+    }
+    resetForm();
   };
 
   return (
     <div className="space-y-8 animate-fade-in-up">
       <PageHeader
-        title="Profiles"
-        subtitle="Manage server groupings and tool visibility"
+        title={t("Profiles")}
+        subtitle={t("Manage server groupings and tool visibility")}
         action={
           !creating && (
             <Button onClick={() => setCreating(true)}>
-              <Plus className="h-4 w-4 mr-2" /> New Profile
+              <Plus className="h-4 w-4 mr-2" />
+              {t("New Profile")}
             </Button>
           )
         }
@@ -62,24 +88,33 @@ export function Profiles() {
       {/* Create Form */}
       {creating && (
         <Card className="animate-scale-in border-cursor-orange/20">
-          <CardContent className="p-4 flex items-center gap-3">
+          <CardContent className="p-4 flex items-center gap-3 flex-wrap">
             <Input
-              placeholder="Profile name"
+              placeholder={t("Profile name")}
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && handleCreate()}
               autoFocus
               className="max-w-sm"
             />
-            <Button onClick={handleCreate}>Create</Button>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setCreating(false);
-                setNewName("");
-              }}
-            >
-              Cancel
+            <Select value={templateId} onValueChange={setTemplateId}>
+              <SelectTrigger className="w-[220px]">
+                <SelectValue placeholder={t("Start from scratch")} />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">{t("Start from scratch")}</SelectItem>
+                {profiles.map((profile) => (
+                  <SelectItem key={profile.id} value={profile.id}>
+                    {t("Copy of {name}", { name: profile.name })}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Button onClick={handleCreate} disabled={!newName.trim()}>
+              {t("Create")}
+            </Button>
+            <Button variant="outline" onClick={resetForm}>
+              {t("Cancel")}
             </Button>
           </CardContent>
         </Card>
@@ -117,7 +152,7 @@ export function Profiles() {
                 </div>
                 <h3 className="font-headline text-base text-cursor-dark mb-1">{profile.name}</h3>
                 <p className="font-body text-xs text-[var(--fg-45)] mb-5">
-                  {profile.isActive ? "Currently active" : "Click to manage"}
+                  {t(profile.isActive ? "Currently active" : "Click to manage")}
                 </p>
                 <div className="flex items-center gap-2 pt-4 border-t border-[var(--fg-06)]">
                   <span
@@ -127,7 +162,7 @@ export function Profiles() {
                     )}
                   />
                   <span className="font-body text-xs text-[var(--fg-40)]">
-                    {profile.serverCount ?? 0} servers
+                    {t("{count} servers", { count: profile.serverCount ?? 0 })}
                   </span>
                 </div>
                 {/* Actions overlay */}
@@ -147,7 +182,7 @@ export function Profiles() {
                           activateProfile(profile.id);
                         }}
                       >
-                        Activate
+                        {t("Activate")}
                       </Button>
                       <Button
                         variant="ghost"
@@ -182,9 +217,11 @@ export function Profiles() {
             <Plus className="h-5 w-5" />
           </div>
           <h3 className="font-headline text-sm font-medium text-cursor-dark group-hover:text-cursor-orange transition-colors">
-            New Profile
+            {t("New Profile")}
           </h3>
-          <p className="font-body text-xs text-[var(--fg-40)] mt-1">Create a server grouping</p>
+          <p className="font-body text-xs text-[var(--fg-40)] mt-1">
+            {t("Create a server grouping")}
+          </p>
         </button>
       </div>
     </div>

@@ -1,24 +1,28 @@
+import { HealthSettings } from "@/components/shared/HealthSettings";
+import { UpdateCheck } from "@/components/shared/UpdateCheck";
+import { useTranslation } from "@/contexts/LocaleContext";
 import { useState, useEffect, useCallback } from "react";
-import { cn, createErrorWithCause, getErrorMessage } from "@/lib/utils";
-import { getApiRuntime, resetRuntime } from "@/lib/api/runtime";
-import { syncRuntimeSettings, applyLoginAutostartSetting } from "@/lib/tauri";
+import { cn, getErrorMessage } from "@/lib/utils";
+import { getApiRuntime } from "@/lib/api/runtime";
 import { PageHeader } from "@/components/shared/PageHeader";
 import { ErrorBanner } from "@/components/shared/ErrorBanner";
 import { useSettings } from "@/hooks/useSettings";
+import { useLockedMutation } from "@/hooks/useLockedMutation";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent } from "@/components/ui/card";
 import { Tabs } from "@/components/ui/tabs";
 import { Cog, Palette, Wrench, AlertTriangle, Eye, EyeOff, ExternalLink } from "lucide-react";
-import type { GeneralSettings, SettingsGroup, SidecarInfo } from "@moor/types";
+import type { GeneralSettings, SettingsGroup, SidecarInfo, LocalePreference } from "@moor/types";
 import { CopyButton } from "@/components/shared/CopyButton";
 import {
   getAdvancedPortStatus,
-  getGeneralSettingRuntimeAction,
   getPortBannerState,
   getSettingsPageLoadState,
+  parseIdleTtlSecondsInput,
   parseTimeoutSecondsInput,
+  type TimeoutSecondsInputState,
 } from "./settings-state";
 
 declare const __APP_VERSION__: string;
@@ -32,12 +36,13 @@ interface SettingRowProps {
 }
 
 function SettingRow({ label, description, children }: SettingRowProps) {
+  const { text } = useTranslation();
   return (
     <div className="flex items-center justify-between py-3.5 px-4">
       <div className="flex-1 min-w-0 mr-4">
-        <p className="font-headline text-sm text-cursor-dark">{label}</p>
+        <p className="font-headline text-sm text-cursor-dark">{text(label)}</p>
         {description && (
-          <p className="font-body text-xs text-[var(--fg-45)] mt-0.5">{description}</p>
+          <p className="font-body text-xs text-[var(--fg-45)] mt-0.5">{text(description)}</p>
         )}
       </div>
       <div className="shrink-0">{children}</div>
@@ -45,19 +50,79 @@ function SettingRow({ label, description, children }: SettingRowProps) {
   );
 }
 
+interface TimeoutSettingRowProps {
+  label: string;
+  description: string;
+  milliseconds: number;
+  bounds: { min: number; max: number };
+  parse: (value: string) => TimeoutSecondsInputState;
+  errorId: string;
+  applyPending: boolean;
+  onApply: (parsed: TimeoutSecondsInputState) => void;
+}
+
+// 所有秒制数值设置共用一份实现；新字段只加一行描述符，不再是又一份 JSX 拷贝。
+function TimeoutSettingRow({
+  label,
+  description,
+  milliseconds,
+  bounds,
+  parse,
+  errorId,
+  applyPending,
+  onApply,
+}: TimeoutSettingRowProps) {
+  const { t } = useTranslation();
+  const [local, setLocal] = useState(String(milliseconds / 1000));
+  const parsed = parse(local);
+
+  useEffect(() => {
+    setLocal(String(milliseconds / 1000));
+  }, [milliseconds]);
+
+  return (
+    <SettingRow label={label} description={description}>
+      <div className="flex flex-col items-end gap-1">
+        <div className="flex items-center gap-2">
+          <Input
+            type="number"
+            min={bounds.min}
+            max={bounds.max}
+            step={1}
+            value={local}
+            aria-invalid={!parsed.valid}
+            aria-describedby={parsed.valid ? undefined : errorId}
+            onChange={(e) => setLocal(e.target.value)}
+            className="w-20 h-8 text-center text-xs"
+          />
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={!parsed.valid || applyPending}
+            onClick={() => onApply(parsed)}
+          >
+            {t("Apply")}
+          </Button>
+        </div>
+        {!parsed.valid && (
+          <p id={errorId} className="font-body text-[11px] text-error-warm">
+            {t("Enter a whole number between {min} and {max}.", bounds)}
+          </p>
+        )}
+      </div>
+    </SettingRow>
+  );
+}
+
 // --- Restart Banner ---
 
-function RestartBanner() {
+function RestartBanner({ title, message }: { title: string; message: string }) {
   return (
     <div className="flex items-start gap-3 bg-cursor-orange/10 border border-cursor-orange/20 rounded-xl px-4 py-3">
       <AlertTriangle className="h-4 w-4 text-cursor-orange shrink-0 mt-0.5" />
       <div className="min-w-0 space-y-0.5">
-        <p className="font-headline text-sm text-cursor-dark">
-          Port changes require reopening Moor
-        </p>
-        <p className="font-body text-xs text-[var(--fg-55)]">
-          Quit and reopen Moor to apply the configured port.
-        </p>
+        <p className="font-headline text-sm text-cursor-dark">{title}</p>
+        <p className="font-body text-xs text-[var(--fg-55)]">{message}</p>
       </div>
     </div>
   );
@@ -73,6 +138,7 @@ interface GroupNavItemProps {
 }
 
 function GroupNavItem({ icon: Icon, label, active, onClick }: GroupNavItemProps) {
+  const { text } = useTranslation();
   return (
     <button
       onClick={onClick}
@@ -84,7 +150,7 @@ function GroupNavItem({ icon: Icon, label, active, onClick }: GroupNavItemProps)
       )}
     >
       <Icon className="h-4 w-4" />
-      {label}
+      {text(label)}
     </button>
   );
 }
@@ -92,6 +158,7 @@ function GroupNavItem({ icon: Icon, label, active, onClick }: GroupNavItemProps)
 // --- Settings Sections ---
 
 function GeneralSection({ onError }: { onError: (message: string | null) => void }) {
+  const { t } = useTranslation();
   const { settings, updateSettings } = useSettings();
 
   const handleSwitch = useCallback(
@@ -99,29 +166,7 @@ function GeneralSection({ onError }: { onError: (message: string | null) => void
       const general: Partial<GeneralSettings> = { [key]: value };
       try {
         onError(null);
-        const action = getGeneralSettingRuntimeAction(key);
-        if (action === "loginAutostart") {
-          await applyLoginAutostartSetting(value);
-          try {
-            await updateSettings({ general });
-          } catch (err) {
-            try {
-              await applyLoginAutostartSetting(!value);
-            } catch (rollbackErr) {
-              throw createErrorWithCause(
-                `${getErrorMessage(err, "Failed to save login auto-start setting")}. Rollback failed: ${getErrorMessage(rollbackErr, "unknown error")}`,
-                rollbackErr,
-              );
-            }
-            throw err;
-          }
-          return;
-        }
-
         await updateSettings({ general });
-        if (action === "windowRuntime") {
-          await syncRuntimeSettings();
-        }
       } catch (err) {
         onError(getErrorMessage(err, "Failed to update runtime settings"));
       }
@@ -133,8 +178,8 @@ function GeneralSection({ onError }: { onError: (message: string | null) => void
     <Card>
       <CardContent className="p-2 divide-y divide-[var(--fg-06)]">
         <SettingRow
-          label="Auto-start on Login"
-          description="Launch Moor automatically when you log in"
+          label={t("Auto-start on Login")}
+          description={t("Launch Moor automatically when you log in")}
         >
           <Switch
             checked={settings.general.autoStartOnLogin}
@@ -142,8 +187,8 @@ function GeneralSection({ onError }: { onError: (message: string | null) => void
           />
         </SettingRow>
         <SettingRow
-          label="Auto-start Servers on Launch"
-          description="Automatically start servers marked as auto-start when Moor opens"
+          label={t("Auto-start Servers on Launch")}
+          description={t("Automatically start servers marked as auto-start when Moor opens")}
         >
           <Switch
             checked={settings.general.autoStartServersOnLaunch}
@@ -151,8 +196,8 @@ function GeneralSection({ onError }: { onError: (message: string | null) => void
           />
         </SettingRow>
         <SettingRow
-          label="Minimize to Tray on Close"
-          description="Keep Moor running in the system tray when the window is closed"
+          label={t("Minimize to Tray on Close")}
+          description={t("Keep Moor running in the system tray when the window is closed")}
         >
           <Switch
             checked={settings.general.minimizeToTrayOnClose}
@@ -160,8 +205,8 @@ function GeneralSection({ onError }: { onError: (message: string | null) => void
           />
         </SettingRow>
         <SettingRow
-          label="Hide Dock Icon on Close"
-          description="Hide the macOS Dock icon after the window is closed"
+          label={t("Hide Dock Icon on Close")}
+          description={t("Hide the macOS Dock icon after the window is closed")}
         >
           <Switch
             checked={settings.general.hideDockIconOnClose}
@@ -170,8 +215,8 @@ function GeneralSection({ onError }: { onError: (message: string | null) => void
           />
         </SettingRow>
         <SettingRow
-          label="Show Window on Launch"
-          description="Display the main window when Moor starts"
+          label={t("Show Window on Launch")}
+          description={t("Display the main window when Moor starts")}
         >
           <Switch
             checked={settings.general.showWindowOnLaunch}
@@ -181,7 +226,7 @@ function GeneralSection({ onError }: { onError: (message: string | null) => void
         </SettingRow>
         {!settings.general.minimizeToTrayOnClose && (
           <p className="px-4 py-2 font-body text-xs text-[var(--fg-35)]">
-            Enable "Minimize to Tray on Close" to configure window visibility on launch
+            {t('Enable "Minimize to Tray on Close" to configure window visibility on launch')}
           </p>
         )}
       </CardContent>
@@ -190,6 +235,7 @@ function GeneralSection({ onError }: { onError: (message: string | null) => void
 }
 
 function AppearanceSection({ onError }: { onError: (message: string | null) => void }) {
+  const { t } = useTranslation();
   const { settings, updateSettings } = useSettings();
 
   const handleThemeChange = useCallback(
@@ -209,21 +255,37 @@ function AppearanceSection({ onError }: { onError: (message: string | null) => v
       <CardContent className="p-2">
         <div className="flex items-center justify-between py-3.5 px-4">
           <div className="flex-1 min-w-0 mr-4">
-            <p className="font-headline text-sm text-cursor-dark">Theme</p>
+            <p className="font-headline text-sm text-cursor-dark">{t("Theme")}</p>
             <p className="font-body text-xs text-[var(--fg-45)] mt-0.5">
-              Choose the application appearance
+              {t("Choose the application appearance")}
             </p>
           </div>
           <Tabs
             value={settings.appearance.theme}
             onValueChange={(v) => void handleThemeChange(v)}
             tabs={[
-              { value: "light", label: "Light" },
-              { value: "dark", label: "Dark" },
-              { value: "system", label: "System" },
+              { value: "light", label: t("Light") },
+              { value: "dark", label: t("Dark") },
+              { value: "system", label: t("System") },
             ]}
           />
         </div>
+        <SettingRow label={t("Language")} description={t("Choose the interface and tray language")}>
+          <Tabs
+            value={settings.appearance.locale ?? "system"}
+            tabs={[
+              { value: "system", label: t("System") },
+              { value: "zh-CN", label: "简体中文" },
+              { value: "en", label: "English" },
+            ]}
+            onValueChange={(value) => {
+              onError(null);
+              void updateSettings({ appearance: { locale: value as LocalePreference } }).catch(
+                (error) => onError(getErrorMessage(error)),
+              );
+            }}
+          />
+        </SettingRow>
       </CardContent>
     </Card>
   );
@@ -233,25 +295,18 @@ function AdvancedSection({
   runtimeInfo,
   onError,
   onPortApplied,
+  onLanAccessApplied,
 }: {
   runtimeInfo: SidecarInfo | null;
   onError: (message: string | null) => void;
   onPortApplied: (port: number) => void;
+  onLanAccessApplied: () => void;
 }) {
+  const { t } = useTranslation();
   const { settings, updateSettings } = useSettings();
   const [localRetention, setLocalRetention] = useState(String(settings.advanced.logRetentionDays));
   const [localPort, setLocalPort] = useState(String(settings.advanced.sidecarPort));
-  const [localRequestTimeout, setLocalRequestTimeout] = useState(
-    String(settings.advanced.mcpRequestTimeoutMs / 1000),
-  );
-  const [localStartTimeout, setLocalStartTimeout] = useState(
-    String(settings.advanced.mcpServerStartTimeoutMs / 1000),
-  );
   const [tokenVisible, setTokenVisible] = useState(false);
-  const requestTimeoutState = parseTimeoutSecondsInput(localRequestTimeout);
-  const startTimeoutState = parseTimeoutSecondsInput(localStartTimeout);
-  const requestTimeoutErrorId = "request-timeout-error";
-  const startTimeoutErrorId = "server-start-timeout-error";
   const portStatus = getAdvancedPortStatus({
     runtimeInfo,
     configuredPort: settings.advanced.sidecarPort,
@@ -260,61 +315,100 @@ function AdvancedSection({
   useEffect(() => {
     setLocalRetention(String(settings.advanced.logRetentionDays));
     setLocalPort(String(settings.advanced.sidecarPort));
-    setLocalRequestTimeout(String(settings.advanced.mcpRequestTimeoutMs / 1000));
-    setLocalStartTimeout(String(settings.advanced.mcpServerStartTimeoutMs / 1000));
-  }, [
-    settings.advanced.logRetentionDays,
-    settings.advanced.sidecarPort,
-    settings.advanced.mcpRequestTimeoutMs,
-    settings.advanced.mcpServerStartTimeoutMs,
-  ]);
+  }, [settings.advanced.logRetentionDays, settings.advanced.sidecarPort]);
 
-  const applyRetention = async () => {
+  const applyRetention = useLockedMutation(
+    async (days: number) => {
+      await updateSettings({ advanced: { logRetentionDays: days } });
+    },
+    {
+      onMutate: () => onError(null),
+      onError: (err) => onError(getErrorMessage(err, "Failed to update log retention")),
+    },
+  );
+
+  const applyPort = useLockedMutation(
+    async (port: number) => {
+      await updateSettings({ advanced: { sidecarPort: port } });
+    },
+    {
+      onMutate: () => onError(null),
+      onError: (err) => onError(getErrorMessage(err, "Failed to update sidecar port")),
+      // onSuccess 首参是 mutation 返回值(void),端口在第二参 variables
+      onSuccess: (_data, port) => onPortApplied(port),
+    },
+  );
+
+  const toggleLanAccess = async (value: boolean) => {
     try {
       onError(null);
-      await updateSettings({ advanced: { logRetentionDays: Number(localRetention) } });
+      await updateSettings({ advanced: { allowLanMcpAccess: value } });
+      onLanAccessApplied();
     } catch (err) {
-      onError(getErrorMessage(err, "Failed to update log retention"));
+      onError(getErrorMessage(err, "Failed to update LAN MCP access"));
     }
   };
 
-  const applyPort = async () => {
-    try {
-      onError(null);
-      const nextPort = Number(localPort);
-      await updateSettings({ advanced: { sidecarPort: nextPort } });
-      onPortApplied(nextPort);
-    } catch (err) {
-      onError(getErrorMessage(err, "Failed to update sidecar port"));
-    }
-  };
+  type TimeoutKey = "mcpRequestTimeoutMs" | "mcpServerStartTimeoutMs" | "mcpSessionIdleTtlMs";
 
-  type TimeoutKey = "mcpRequestTimeoutMs" | "mcpServerStartTimeoutMs";
+  const timeoutFields = [
+    {
+      key: "mcpRequestTimeoutMs",
+      label: t("Request Timeout"),
+      description: t(
+        "Timeout for MCP JSON-RPC requests in seconds (5-300). Applies to the next MCP request.",
+      ),
+      bounds: { min: 5, max: 300 },
+      parse: parseTimeoutSecondsInput,
+      errorId: "request-timeout-error",
+    },
+    {
+      key: "mcpServerStartTimeoutMs",
+      label: t("Server Start Timeout"),
+      description: t(
+        "Total startup wait for MCP servers in seconds (5-300). Applies to the next server start.",
+      ),
+      bounds: { min: 5, max: 300 },
+      parse: parseTimeoutSecondsInput,
+      errorId: "server-start-timeout-error",
+    },
+    {
+      key: "mcpSessionIdleTtlMs",
+      label: t("Session Idle TTL"),
+      description: t(
+        "Idle expiry for MCP sessions in seconds (300-86400). Idle clients re-initialize on their next request.",
+      ),
+      bounds: { min: 300, max: 86400 },
+      parse: parseIdleTtlSecondsInput,
+      errorId: "session-idle-ttl-error",
+    },
+  ] as const satisfies {
+    key: TimeoutKey;
+    label: string;
+    description: string;
+    bounds: { min: number; max: number };
+    parse: (value: string) => TimeoutSecondsInputState;
+    errorId: string;
+  }[];
 
-  const applyTimeout = async (
-    key: TimeoutKey,
-    parsed: typeof requestTimeoutState,
-    label: string,
-  ) => {
-    try {
-      onError(null);
-      if (!parsed.valid) {
-        onError(parsed.message);
-        return;
-      }
-      await updateSettings({ advanced: { [key]: parsed.milliseconds } });
-    } catch (err) {
-      onError(getErrorMessage(err, `Failed to update ${label}`));
-    }
-  };
+  const applyTimeout = useLockedMutation(
+    async (input: { key: TimeoutKey; milliseconds: number; label: string }) => {
+      await updateSettings({ advanced: { [input.key]: input.milliseconds } });
+    },
+    {
+      onMutate: () => onError(null),
+      onError: (err, input) => onError(getErrorMessage(err, `Failed to update ${input.label}`)),
+    },
+  );
 
   return (
     <div className="space-y-4">
       <Card>
         <CardContent className="p-2 divide-y divide-[var(--fg-06)]">
+          <HealthSettings onError={onError} />
           <SettingRow
-            label="Log Retention"
-            description="Number of days to keep audit logs (0 for unlimited)"
+            label={t("Log Retention")}
+            description={t("Number of days to keep audit logs (0 for unlimited)")}
           >
             <div className="flex items-center gap-2">
               <Input
@@ -325,91 +419,57 @@ function AdvancedSection({
                 onChange={(e) => setLocalRetention(e.target.value)}
                 className="w-20 h-8 text-center text-xs"
               />
-              <Button variant="secondary" size="sm" onClick={() => void applyRetention()}>
-                Apply
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={applyRetention.pending}
+                onClick={() => void applyRetention.mutate(Number(localRetention))}
+              >
+                {t("Apply")}
               </Button>
             </div>
           </SettingRow>
-          <SettingRow label="Audit Logging" description="Record tool calls in the audit log">
+          <SettingRow
+            label={t("Audit Logging")}
+            description={t("Record tool calls in the audit log")}
+          >
             <Switch
               checked={settings.advanced.enableAuditLogging}
               onCheckedChange={(v) => void updateSettings({ advanced: { enableAuditLogging: v } })}
             />
           </SettingRow>
           <SettingRow
-            label="Request Timeout"
-            description="Timeout for MCP JSON-RPC requests in seconds (5-300). Applies to the next MCP request."
+            label={t("Allow LAN MCP Access")}
+            description={t(
+              "Expose /mcp on all interfaces for WSL2/LAN clients; /api stays loopback-only (requires restart)",
+            )}
           >
-            <div className="flex flex-col items-end gap-1">
-              <div className="flex items-center gap-2">
-                <Input
-                  type="number"
-                  min={5}
-                  max={300}
-                  step={1}
-                  value={localRequestTimeout}
-                  aria-invalid={!requestTimeoutState.valid}
-                  aria-describedby={requestTimeoutState.valid ? undefined : requestTimeoutErrorId}
-                  onChange={(e) => setLocalRequestTimeout(e.target.value)}
-                  className="w-20 h-8 text-center text-xs"
-                />
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={!requestTimeoutState.valid}
-                  onClick={() =>
-                    void applyTimeout("mcpRequestTimeoutMs", requestTimeoutState, "request timeout")
-                  }
-                >
-                  Apply
-                </Button>
-              </div>
-              {!requestTimeoutState.valid && (
-                <p id={requestTimeoutErrorId} className="font-body text-[11px] text-error-warm">
-                  {requestTimeoutState.message}
-                </p>
-              )}
-            </div>
+            <Switch
+              checked={settings.advanced.allowLanMcpAccess}
+              onCheckedChange={(v) => void toggleLanAccess(v)}
+            />
           </SettingRow>
-          <SettingRow
-            label="Server Start Timeout"
-            description="Total startup wait for MCP servers in seconds (5-300). Applies to the next server start."
-          >
-            <div className="flex flex-col items-end gap-1">
-              <div className="flex items-center gap-2">
-                <Input
-                  type="number"
-                  min={5}
-                  max={300}
-                  step={1}
-                  value={localStartTimeout}
-                  aria-invalid={!startTimeoutState.valid}
-                  aria-describedby={startTimeoutState.valid ? undefined : startTimeoutErrorId}
-                  onChange={(e) => setLocalStartTimeout(e.target.value)}
-                  className="w-20 h-8 text-center text-xs"
-                />
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={!startTimeoutState.valid}
-                  onClick={() =>
-                    void applyTimeout(
-                      "mcpServerStartTimeoutMs",
-                      startTimeoutState,
-                      "server start timeout",
-                    )
-                  }
-                >
-                  Apply
-                </Button>
-              </div>
-              {!startTimeoutState.valid && (
-                <p id={startTimeoutErrorId} className="font-body text-[11px] text-error-warm">
-                  {startTimeoutState.message}
-                </p>
-              )}
-            </div>
-          </SettingRow>
+          {timeoutFields.map((field) => (
+            <TimeoutSettingRow
+              key={field.key}
+              label={field.label}
+              description={field.description}
+              milliseconds={settings.advanced[field.key]}
+              bounds={field.bounds}
+              parse={field.parse}
+              errorId={field.errorId}
+              applyPending={applyTimeout.pending}
+              onApply={(parsed) => {
+                if (parsed.valid) {
+                  void applyTimeout.mutate({
+                    key: field.key,
+                    milliseconds: parsed.milliseconds,
+                    label: field.label,
+                  });
+                }
+              }}
+            />
+          ))}
         </CardContent>
       </Card>
 
@@ -417,8 +477,8 @@ function AdvancedSection({
         <CardContent className="p-2 divide-y divide-[var(--fg-06)]">
           <div>
             <SettingRow
-              label="Sidecar Port"
-              description="Port for the Moor API server (requires restart)"
+              label={t("Sidecar Port")}
+              description={t("Port for the Moor API server (requires restart)")}
             >
               <div className="flex items-center gap-2">
                 <Input
@@ -429,25 +489,31 @@ function AdvancedSection({
                   onChange={(e) => setLocalPort(e.target.value)}
                   className="w-24 h-8 text-center text-xs"
                 />
-                <Button variant="secondary" size="sm" onClick={() => void applyPort()}>
-                  Apply
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={applyPort.pending}
+                  onClick={() => void applyPort.mutate(Number(localPort))}
+                >
+                  {t("Apply")}
                 </Button>
               </div>
             </SettingRow>
             {portStatus?.kind === "mismatch" && (
               <p className="px-4 pb-3 -mt-1 font-body text-xs text-[var(--fg-45)]">
-                Currently running on port {portStatus.currentPort}; configured for port{" "}
-                {portStatus.configuredPort}. The configured port may already be used by another Moor
-                instance.
+                {t(
+                  "Currently running on port {current}; configured for port {configured}. The configured port may already be used by another Moor instance.",
+                  { current: portStatus.currentPort, configured: portStatus.configuredPort },
+                )}
               </p>
             )}
           </div>
           <div className="py-3.5 px-4">
             <div className="flex items-center justify-between mb-2">
               <div className="flex-1 min-w-0 mr-4">
-                <p className="font-headline text-sm text-cursor-dark">API Token</p>
+                <p className="font-headline text-sm text-cursor-dark">{t("API Token")}</p>
                 <p className="font-body text-xs text-[var(--fg-45)] mt-0.5">
-                  Authentication token for the Moor API
+                  {t("Authentication token for the Moor API")}
                 </p>
               </div>
             </div>
@@ -457,7 +523,7 @@ function AdvancedSection({
                   ? tokenVisible
                     ? runtimeInfo.apiToken
                     : "•".repeat(20)
-                  : "Loading..."}
+                  : t("Loading...")}
               </code>
               <Button variant="ghost" size="icon" onClick={() => setTokenVisible(!tokenVisible)}>
                 {tokenVisible ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -473,7 +539,7 @@ function AdvancedSection({
           <div className="flex items-center justify-between">
             <div>
               <p className="font-headline text-sm text-cursor-dark">Moor v{__APP_VERSION__}</p>
-              <p className="font-body text-xs text-[var(--fg-40)]">MCP Gateway Manager</p>
+              <p className="font-body text-xs text-[var(--fg-40)]">{t("MCP Gateway Manager")}</p>
             </div>
             <a
               href="https://github.com/varandrew/moor"
@@ -484,6 +550,7 @@ function AdvancedSection({
               <ExternalLink className="h-4 w-4" />
             </a>
           </div>
+          <UpdateCheck />
         </CardContent>
       </Card>
     </div>
@@ -499,10 +566,12 @@ const groups: { key: SettingsGroup; label: string; icon: React.ElementType }[] =
 ];
 
 export function SettingsPage() {
+  const { t } = useTranslation();
   const [activeGroup, setActiveGroup] = useState<SettingsGroup>("general");
   const [runtimeInfo, setRuntimeInfo] = useState<SidecarInfo | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [portChangeApplied, setPortChangeApplied] = useState(false);
+  const [lanAccessChangeApplied, setLanAccessChangeApplied] = useState(false);
   const { settings, isLoading, isError, error, resetSettings } = useSettings();
   const loadState = getSettingsPageLoadState({ isLoading, isError, error });
   const portBannerState = loadState.canRenderControls
@@ -525,18 +594,10 @@ export function SettingsPage() {
     if (!window.confirm("Reset all settings to their default values?")) return;
     try {
       setErrorMessage(null);
-      const previousAutoStartOnLogin = settings.general.autoStartOnLogin;
-      await applyLoginAutostartSetting(false);
-      try {
-        await resetSettings();
-      } catch (err) {
-        await applyLoginAutostartSetting(previousAutoStartOnLogin);
-        throw err;
-      }
-      await syncRuntimeSettings();
-      resetRuntime();
+      await resetSettings();
       await refreshRuntimeInfo();
       setPortChangeApplied(false);
+      setLanAccessChangeApplied(false);
     } catch (err) {
       setErrorMessage(getErrorMessage(err, "Failed to reset settings"));
     }
@@ -553,19 +614,30 @@ export function SettingsPage() {
   return (
     <div className="space-y-6 animate-fade-in-up">
       <PageHeader
-        title="Settings"
-        subtitle="Configure Moor to your preferences"
+        title={t("Settings")}
+        subtitle={t("Configure Moor to your preferences")}
         action={
           loadState.canRenderControls ? (
             <Button variant="outline" size="sm" onClick={handleReset}>
-              Reset to Defaults
+              {t("Reset to Defaults")}
             </Button>
           ) : undefined
         }
       />
 
       {loadState.kind === "error" && <ErrorBanner message={loadState.message} />}
-      {portBannerState?.kind === "restart" && <RestartBanner />}
+      {portBannerState?.kind === "restart" && (
+        <RestartBanner
+          title={t("Port changes require reopening Moor")}
+          message={t("Quit and reopen Moor to apply the configured port.")}
+        />
+      )}
+      {lanAccessChangeApplied && (
+        <RestartBanner
+          title={t("LAN access changes require reopening Moor")}
+          message={t("Quit and reopen Moor to apply the new network binding.")}
+        />
+      )}
       {errorMessage && <ErrorBanner message={errorMessage} />}
 
       {loadState.canRenderControls && (
@@ -589,6 +661,7 @@ export function SettingsPage() {
               <AdvancedSection
                 runtimeInfo={runtimeInfo}
                 onError={setErrorMessage}
+                onLanAccessApplied={() => setLanAccessChangeApplied(true)}
                 onPortApplied={(nextPort) =>
                   setPortChangeApplied(runtimeInfo !== null && runtimeInfo.port !== nextPort)
                 }

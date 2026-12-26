@@ -1,17 +1,23 @@
 import { describe, expect, it } from "vite-plus/test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ServersToolbar } from "@/components/servers/ServersToolbar";
+import { LocaleContext } from "@/contexts/LocaleContext";
 
 const noop = () => undefined;
 
-function renderToolbar(viewMode: "list" | "grid") {
+function renderToolbar(
+  viewMode: "list" | "grid",
+  { locale = "en", searchQuery = "" }: { locale?: "en" | "zh-CN"; searchQuery?: string } = {},
+) {
   return renderToStaticMarkup(
-    <ServersToolbar
-      searchQuery=""
-      onSearchQueryChange={noop}
-      viewMode={viewMode}
-      onViewModeChange={noop}
-    />,
+    <LocaleContext.Provider value={locale}>
+      <ServersToolbar
+        searchQuery={searchQuery}
+        onSearchQueryChange={noop}
+        viewMode={viewMode}
+        onViewModeChange={noop}
+      />
+    </LocaleContext.Provider>,
   );
 }
 
@@ -47,5 +53,23 @@ describe("ServersToolbar view toggle", () => {
     // The segmented control container carries the joined look (rounded + border).
     // Both view buttons share one parent container with no gap between them.
     expect(markup).toContain("rounded-lg");
+  });
+});
+
+describe("ServersToolbar locale", () => {
+  it("labels the search box and the view toggle in the interface language", () => {
+    const markup = renderToolbar("grid", { locale: "zh-CN" });
+    expect(markup).toContain('placeholder="搜索服务器…"');
+    expect(markup).toContain('aria-label="搜索服务器"');
+    expect(markup).toContain('aria-label="服务器视图"');
+    expect(markup).toContain('aria-label="列表视图"');
+    expect(markup).toContain('aria-label="网格视图"');
+    expect(markup).not.toContain("Grid view");
+  });
+
+  it("translates the clear-search button", () => {
+    const markup = renderToolbar("list", { locale: "zh-CN", searchQuery: "git" });
+    expect(markup).toContain('aria-label="清除搜索"');
+    expect(markup).toContain('title="清除搜索"');
   });
 });

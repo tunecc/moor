@@ -5,6 +5,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { DndContext } from "@dnd-kit/core";
 import { ServerGroupSection } from "@/components/servers/ServerGroupSection";
+import { LocaleContext } from "@/contexts/LocaleContext";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -20,6 +21,8 @@ interface MountOptions {
   onStopAll?: (() => Promise<void>) | undefined;
   startAllDisabled?: boolean;
   stopAllDisabled?: boolean;
+  locale?: "en" | "zh-CN";
+  name?: string;
 }
 
 const mounted: Array<{ root: ReturnType<typeof createRoot>; container: HTMLDivElement }> = [];
@@ -46,28 +49,30 @@ function mount(options: MountOptions = {}) {
 
   act(() => {
     root.render(
-      <DndContext>
-        <ServerGroupSection
-          id={options.isUngrouped ? "__ungrouped__" : "g1"}
-          name={options.isUngrouped ? "Ungrouped" : "Dev"}
-          isUngrouped={options.isUngrouped ?? false}
-          count={options.count ?? 0}
-          collapsed={options.collapsed ?? false}
-          canMoveUp={options.canMoveUp ?? false}
-          canMoveDown={options.canMoveDown ?? false}
-          onToggleCollapse={onToggleCollapse}
-          onRename={noop}
-          onDelete={noop}
-          onMoveUp={onMoveUp}
-          onMoveDown={onMoveDown}
-          onStartAll={onStartAll}
-          onStopAll={onStopAll}
-          startAllDisabled={options.startAllDisabled ?? false}
-          stopAllDisabled={options.stopAllDisabled ?? false}
-        >
-          <div data-testid="content">content</div>
-        </ServerGroupSection>
-      </DndContext>,
+      <LocaleContext.Provider value={options.locale ?? "en"}>
+        <DndContext>
+          <ServerGroupSection
+            id={options.isUngrouped ? "__ungrouped__" : "g1"}
+            name={options.name ?? (options.isUngrouped ? "Ungrouped" : "Dev")}
+            isUngrouped={options.isUngrouped ?? false}
+            count={options.count ?? 0}
+            collapsed={options.collapsed ?? false}
+            canMoveUp={options.canMoveUp ?? false}
+            canMoveDown={options.canMoveDown ?? false}
+            onToggleCollapse={onToggleCollapse}
+            onRename={noop}
+            onDelete={noop}
+            onMoveUp={onMoveUp}
+            onMoveDown={onMoveDown}
+            onStartAll={onStartAll}
+            onStopAll={onStopAll}
+            startAllDisabled={options.startAllDisabled ?? false}
+            stopAllDisabled={options.stopAllDisabled ?? false}
+          >
+            <div data-testid="content">content</div>
+          </ServerGroupSection>
+        </DndContext>
+      </LocaleContext.Provider>,
     );
   });
 
@@ -210,5 +215,71 @@ describe("ServerGroupSection header row collapse", () => {
     expect(expanded.container.querySelector('[role="button"]')?.getAttribute("aria-expanded")).toBe(
       "true",
     );
+  });
+});
+
+describe("ServerGroupSection locale", () => {
+  const header = (container: HTMLElement) =>
+    container.querySelector('[role="button"]') as HTMLDivElement;
+
+  it("labels the group actions in the interface language", () => {
+    const { container } = mount({ count: 2, locale: "zh-CN" });
+    expect(header(container).getAttribute("aria-label")).toBe("折叠Dev");
+    expect(
+      container.querySelector('button[title="启动 Dev 中的全部服务器"]')?.getAttribute("title"),
+    ).toBe("启动 Dev 中的全部服务器");
+    expect(container.querySelector('button[title="停止 Dev 中的全部服务器"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="重命名Dev"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="删除Dev"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("Start all servers");
+  });
+
+  it("uses the translated name for the ungrouped header", () => {
+    const { container } = mount({
+      isUngrouped: true,
+      name: "未分组",
+      count: 2,
+      collapsed: true,
+      locale: "zh-CN",
+    });
+    expect(header(container).getAttribute("aria-label")).toBe("展开未分组");
+    expect(header(container).textContent).toContain("未分组");
+  });
+
+  it("shows the empty hint in the interface language", () => {
+    const { container } = mount({ count: 0, collapsed: true, locale: "zh-CN" });
+    expect(container.textContent).toContain("空分组——把服务器拖到这里。");
+  });
+
+  it("translates the delete confirmation for a single server", () => {
+    const { container } = mount({ count: 1, locale: "zh-CN" });
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[title="删除Dev"]')?.click();
+    });
+    // 对话框通过 portal 挂在 document.body 下
+    expect(document.body.textContent).toContain(
+      "删除“Dev”？其中 1 个服务器将移到“未分组”，服务器本身不会被删除。",
+    );
+    expect(document.body.textContent).toContain("删除分组");
+  });
+
+  it("translates the delete confirmation for several servers", () => {
+    const { container } = mount({ count: 3, locale: "zh-CN" });
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[title="删除Dev"]')?.click();
+    });
+    expect(document.body.textContent).toContain(
+      "删除“Dev”？其中 3 个服务器将移到“未分组”，服务器本身不会被删除。",
+    );
+  });
+
+  it("translates the rename dialog", () => {
+    const { container } = mount({ count: 2, locale: "zh-CN" });
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[title="重命名Dev"]')?.click();
+    });
+    expect(document.body.textContent).toContain("请为“Dev”输入新名称。");
+    expect(document.body.querySelector('input[aria-label="分组名称"]')).not.toBeNull();
+    expect(document.body.textContent).toContain("保存");
   });
 });

@@ -51,15 +51,15 @@ mcp-router 在服务器首页提供了：
 
 ## 3. 用户决策摘要
 
-| 决策点 | 选择 |
-|---|---|
-| 参考深度 | 学交互，保留 moor 视觉 |
-| 默认视图 | List；选择写入 localStorage |
-| 搜索字段 | 仅 `server.name` |
-| 卡片策略 | List = 现有完整卡；Grid = 紧凑卡 |
-| 拖拽 | 仅 List |
-| 实现结构 | 拆分 Toolbar / ListView / GridView + preference hook（方案 B） |
-| 工具栏位置 | PageHeader 下方独立一行 |
+| 决策点     | 选择                                                           |
+| ---------- | -------------------------------------------------------------- |
+| 参考深度   | 学交互，保留 moor 视觉                                         |
+| 默认视图   | List；选择写入 localStorage                                    |
+| 搜索字段   | 仅 `server.name`                                               |
+| 卡片策略   | List = 现有完整卡；Grid = 紧凑卡                               |
+| 拖拽       | 仅 List                                                        |
+| 实现结构   | 拆分 Toolbar / ListView / GridView + preference hook（方案 B） |
+| 工具栏位置 | PageHeader 下方独立一行                                        |
 
 ## 4. 架构
 
@@ -76,14 +76,14 @@ src/pages/Servers.tsx
 
 ### 4.2 文件职责
 
-| 路径 | 职责 | 不负责 |
-|---|---|---|
-| `src/pages/Servers.tsx` | 数据获取、search 状态、过滤、面板显隐、选择 List/Grid | 具体列表/网格 DOM 细节 |
-| `src/components/servers/ServersToolbar.tsx` | 搜索输入 UI、视图切换按钮 | server 业务数据 |
-| `src/components/servers/ServerListView.tsx` | DnD + full `ServerCard` 列表 | 搜索、视图偏好 |
-| `src/components/servers/ServerGridView.tsx` | 响应式 grid + compact `ServerCard` | 拖拽、搜索 |
-| `src/components/servers/ServerCard.tsx` | `variant: "full" \| "compact"` 两套布局，复用控件子组件 | 页面级状态 |
-| `src/hooks/useServerViewPreferences.ts` | `list \| grid` 读写与校验 | searchQuery |
+| 路径                                        | 职责                                                    | 不负责                 |
+| ------------------------------------------- | ------------------------------------------------------- | ---------------------- |
+| `src/pages/Servers.tsx`                     | 数据获取、search 状态、过滤、面板显隐、选择 List/Grid   | 具体列表/网格 DOM 细节 |
+| `src/components/servers/ServersToolbar.tsx` | 搜索输入 UI、视图切换按钮                               | server 业务数据        |
+| `src/components/servers/ServerListView.tsx` | DnD + full `ServerCard` 列表                            | 搜索、视图偏好         |
+| `src/components/servers/ServerGridView.tsx` | 响应式 grid + compact `ServerCard`                      | 拖拽、搜索             |
+| `src/components/servers/ServerCard.tsx`     | `variant: "full" \| "compact"` 两套布局，复用控件子组件 | 页面级状态             |
+| `src/hooks/useServerViewPreferences.ts`     | `list \| grid` 读写与校验                               | searchQuery            |
 
 建议抽出的纯函数（便于单测；具体路径实现时二选一：`src/pages/servers/` 或 `src/lib/`）：
 
@@ -138,12 +138,12 @@ normalized === "" → 全部通过
 
 ### 5.3 空态
 
-| 条件 | UI |
-|---|---|
-| loading | 现有 `PageLoading` |
-| `servers.length === 0` | 现有「Add Your First Server」虚线 CTA |
+| 条件                      | UI                                                           |
+| ------------------------- | ------------------------------------------------------------ |
+| loading                   | 现有 `PageLoading`                                           |
+| `servers.length === 0`    | 现有「Add Your First Server」虚线 CTA                        |
 | 有 servers 且过滤结果为空 | 搜索空态：提示 `No servers match "{query}"` + `Clear search` |
-| 有过滤结果 | List 或 Grid |
+| 有过滤结果                | List 或 Grid                                                 |
 
 搜索空态复用/扩展 `EmptyState` 或同等风格的中性空态，**禁止**误用「添加第一台」CTA。
 
@@ -199,16 +199,16 @@ variant?: "full" | "compact"; // default "full"
 
 Compact **保留功能，压缩密度**：
 
-| 元素 | full | compact |
-|---|---|---|
-| 拖拽手柄 | 有（由父传入） | 忽略 `dragHandle` |
-| 头像 | 10×10 | 约 8×8 |
-| 名称 / AutoStart / StatusBadge | 有 | 有 |
-| 命令或 URL 预览 | 有 | 有，单行 truncate，更弱字号 |
-| 启停 / 详情 / 删除 | 有 | 有 |
-| 删除确认行 | 有 | 有 |
-| 错误 `ErrorBanner` | 有 | 有 |
-| 内边距 | `p-4` | `p-3` |
+| 元素                           | full           | compact                     |
+| ------------------------------ | -------------- | --------------------------- |
+| 拖拽手柄                       | 有（由父传入） | 忽略 `dragHandle`           |
+| 头像                           | 10×10          | 约 8×8                      |
+| 名称 / AutoStart / StatusBadge | 有             | 有                          |
+| 命令或 URL 预览                | 有             | 有，单行 truncate，更弱字号 |
+| 启停 / 详情 / 删除             | 有             | 有                          |
+| 删除确认行                     | 有             | 有                          |
+| 错误 `ErrorBanner`             | 有             | 有                          |
+| 内边距                         | `p-4`          | `p-3`                       |
 
 实现要求：在同一文件内分支布局，复用 `ServerIdentity`、`ServerControls`、`RemoveFeedbackRow`、`LifecycleButton` 等，避免复制第二套业务逻辑。
 
@@ -242,13 +242,13 @@ const filteredServers = useMemo(
 
 ## 8. 错误处理
 
-| 场景 | 处理 |
-|---|---|
+| 场景                          | 处理                                            |
+| ----------------------------- | ----------------------------------------------- |
 | localStorage 不可用或写入失败 | 回退内存 state，不阻断页面；可选 `console.warn` |
-| 非法 viewMode 缓存 | normalize 为 `"list"` |
-| 排序 API 失败 | 保持现有 `orderError` banner |
-| 启停/删除失败 | 保持 `ServerCard` 现有反馈 |
-| 搜索无结果 | 搜索空态，可一键清空 |
+| 非法 viewMode 缓存            | normalize 为 `"list"`                           |
+| 排序 API 失败                 | 保持现有 `orderError` banner                    |
+| 启停/删除失败                 | 保持 `ServerCard` 现有反馈                      |
+| 搜索无结果                    | 搜索空态，可一键清空                            |
 
 ## 9. 测试计划
 

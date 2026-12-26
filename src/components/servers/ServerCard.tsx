@@ -1,12 +1,27 @@
+import { HealthBadge } from "./ServerHealth";
+import type { ServerHealth } from "@moor/types";
+import { useTranslation } from "@/contexts/LocaleContext";
 import { useState, type KeyboardEvent, type ReactNode } from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/shared/StatusBadge";
 import { ErrorBanner } from "@/components/shared/ErrorBanner";
+import { OpenLogButton } from "@/components/servers/OpenLogButton";
+import { useServerAuthorization } from "@/hooks/useServerAuthorization";
+import {
+  AuthorizationButton,
+  AuthorizationLinkButton,
+  authorizationNotice,
+} from "@/components/servers/ServerAuthorization";
 import { AlertTriangle, Loader2, Play, Square, Terminal, Trash2, Zap } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import type { Server } from "@moor/types";
-import type { ServerAction } from "@/hooks/server-patch-utils";
+import {
+  requiresAuthorization,
+  resolveDisplayStatus,
+  type ServerAction,
+} from "@/lib/server-status";
+import { useLockedMutation } from "@/hooks/useLockedMutation";
 import { cn, getErrorMessage } from "@/lib/utils";
 
 type RemoveFeedback =
@@ -35,6 +50,7 @@ function getRemoveFeedback({
 
 interface ServerCardProps {
   server: Server;
+  health?: ServerHealth;
   action?: ServerAction;
   variant?: "full" | "compact";
   dragHandle?: ReactNode;
@@ -78,15 +94,18 @@ function ServerAvatar({
 
 function ServerIdentity({
   server,
+  health,
   commandPreview,
   displayStatus,
   compact = false,
 }: {
   server: Server;
+  health?: ServerHealth;
   commandPreview: string;
   displayStatus: string;
   compact?: boolean;
 }) {
+  const { t } = useTranslation();
   return (
     <div className="min-w-0 flex-1">
       <div className="flex items-center gap-2 mb-0.5">
@@ -94,11 +113,12 @@ function ServerIdentity({
           {server.name}
         </span>
         {server.autoStart && (
-          <span title="Auto Start" className="inline-flex shrink-0">
+          <span title={t("Auto Start")} className="inline-flex shrink-0">
             <Zap className="h-3 w-3 text-gold" />
           </span>
         )}
         {!compact && <StatusBadge status={displayStatus} />}
+        {!compact && health && health.status !== "unknown" && <HealthBadge snapshot={health} />}
       </div>
       {commandPreview && (
         <p
@@ -131,6 +151,7 @@ function LifecycleButton({
   onStart: (id: string) => Promise<void>;
   onStop: (id: string) => Promise<void>;
 }) {
+  const { t } = useTranslation();
   if (isRunning) {
     return (
       <Button
@@ -139,7 +160,7 @@ function LifecycleButton({
         className="text-[var(--fg-45)] hover:text-error-warm hover:bg-error-warm/10 active:bg-error-warm/20 transition-all duration-150"
         disabled={isBusy}
         onClick={() => void onStop(serverId)}
-        title={isStopping ? "Stopping server" : "Stop server"}
+        title={isStopping ? t("Stopping server") : t("Stop server")}
       >
         {isStopping ? <Loader2 className="h-4 w-4 animate-spin" /> : <Square className="h-4 w-4" />}
       </Button>
@@ -153,7 +174,7 @@ function LifecycleButton({
       className="text-[var(--fg-45)] hover:text-success-muted hover:bg-success-muted/10 active:bg-success-muted/20 transition-all duration-150"
       disabled={isBusy}
       onClick={() => void onStart(serverId)}
-      title={isStarting ? "Starting server" : "Start server"}
+      title={isStarting ? t("Starting server") : t("Start server")}
     >
       {isStarting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
     </Button>
@@ -179,6 +200,7 @@ function ServerControls({
   onStop: (id: string) => Promise<void>;
   onRequestRemove: () => void;
 }) {
+  const { t } = useTranslation();
   const controlsDisabled = isBusy || isRemoving;
 
   return (
@@ -203,8 +225,8 @@ function ServerControls({
         className="text-[var(--fg-45)] hover:text-error-warm hover:bg-error-warm/10 active:bg-error-warm/20 transition-all duration-150"
         disabled={controlsDisabled}
         onClick={onRequestRemove}
-        title="Remove server"
-        aria-label={`Remove ${server.name}`}
+        title={t("Remove server")}
+        aria-label={t("Remove {name}", { name: server.name })}
       >
         {isRemoving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
       </Button>
@@ -214,13 +236,16 @@ function ServerControls({
 
 function RemoveFeedbackRow({
   feedback,
+  serverName,
   onCancel,
   onConfirm,
 }: {
   feedback: NonNullable<RemoveFeedback>;
+  serverName: string;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  const { t } = useTranslation();
   const isError = feedback.kind === "error";
   const isRemoving = feedback.kind === "removing";
 
@@ -240,20 +265,26 @@ function RemoveFeedbackRow({
             className={cn("h-3.5 w-3.5 shrink-0", isError ? "text-error-warm" : "text-gold")}
           />
         )}
-        <p
+        <div
           className={cn(
             "truncate font-body text-xs",
             isError ? "text-error-warm" : "text-[var(--fg-55)]",
           )}
           title={feedback.message}
         >
-          {feedback.message}
-        </p>
+          {isError ? (
+            <ErrorBanner message={feedback.message} />
+          ) : (
+            t(isRemoving ? "Removing {name}..." : 'Remove "{name}"? This cannot be undone.', {
+              name: serverName,
+            })
+          )}
+        </div>
       </div>
       {feedback.kind === "confirm" && (
         <div className="flex shrink-0 items-center gap-1.5">
           <Button variant="ghost" size="sm" onClick={onCancel}>
-            Cancel
+            {t("Cancel")}
           </Button>
           <Button
             variant="ghost"
@@ -261,21 +292,82 @@ function RemoveFeedbackRow({
             className="text-error-warm hover:bg-error-warm/10 hover:text-error-warm"
             onClick={onConfirm}
           >
-            Remove
+            {t("Remove")}
           </Button>
         </div>
       )}
       {feedback.kind === "error" && (
         <Button variant="ghost" size="sm" onClick={onCancel}>
-          Dismiss
+          {t("Dismiss")}
         </Button>
       )}
     </div>
   );
 }
 
+// 授权类故障给出就地可操作的入口，其余错误保持原始诊断展示。
+export function ServerCardError({ server }: { server: Server }) {
+  const { t, text } = useTranslation();
+  const navigate = useNavigate();
+  const { authorization, start } = useServerAuthorization(server.id);
+  const state = authorization?.state;
+  const [failure, setFailure] = useState<string | null>(null);
+  const mutation = useLockedMutation(
+    async () => {
+      await start(authorization?.clientId ?? undefined);
+    },
+    {
+      onMutate: () => setFailure(null),
+      onError: (error) => setFailure(getErrorMessage(error)),
+    },
+  );
+  if (state === "authorized" && requiresAuthorization(server.errorMessage)) {
+    return <ErrorBanner message="Authorized. Start the server to connect." className="mt-3" />;
+  }
+  if (state !== "required" && state !== "authorizing" && state !== "error") {
+    return (
+      <ErrorBanner
+        message={server.errorMessage ?? ""}
+        variant="mono"
+        className="mt-3"
+        action={<OpenLogButton serverId={server.id} />}
+      />
+    );
+  }
+  const waiting = state === "authorizing";
+  return (
+    <ErrorBanner
+      message={failure ? failure : authorizationNotice(state, authorization, text)}
+      className="mt-3"
+      action={
+        <div className="flex gap-2">
+          {failure ? (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => navigate(`/servers/${encodeURIComponent(server.id)}`)}
+            >
+              {t("Server details")}
+            </Button>
+          ) : waiting ? (
+            <AuthorizationLinkButton url={authorization?.authorizationUrl} />
+          ) : (
+            <AuthorizationButton
+              state={state}
+              pending={mutation.pending}
+              onClick={() => void mutation.mutate()}
+            />
+          )}
+          <OpenLogButton serverId={server.id} />
+        </div>
+      }
+    />
+  );
+}
+
 export function ServerCard({
   server,
+  health,
   action,
   variant = "full",
   dragHandle,
@@ -285,16 +377,24 @@ export function ServerCard({
   onRemove,
 }: ServerCardProps) {
   const isCompact = variant === "compact";
+  const { t } = useTranslation();
   const [confirmingRemove, setConfirmingRemove] = useState(false);
-  const [isRemoving, setIsRemoving] = useState(false);
   const [removeError, setRemoveError] = useState<string | null>(null);
   const navigate = useNavigate();
+  const removeMutation = useLockedMutation(async (serverId: string) => {
+    try {
+      await onRemove(serverId);
+      setConfirmingRemove(false);
+    } catch (err) {
+      setRemoveError(getErrorMessage(err, "Unable to remove server"));
+    }
+  });
+  const isRemoving = removeMutation.pending;
   const isRunning = server.status === "running";
   const isError = server.status === "error";
-  const isStarting = server.status === "starting" || action === "starting";
-  const isStopping = action === "stopping";
+  // 合成规则唯一权威在 server-status 模块；isRunning/isError 直读持久态（按钮形态依赖真实 status）
+  const { isStarting, isStopping, status: displayStatus } = resolveDisplayStatus(server, action);
   const commandPreview = getCommandPreview(server);
-  const displayStatus = isStopping ? "stopping" : server.status;
   const removeFeedback = getRemoveFeedback({
     serverName: server.name,
     confirmingRemove,
@@ -319,19 +419,7 @@ export function ServerCard({
     }
   };
 
-  const handleRemove = async () => {
-    setIsRemoving(true);
-    setRemoveError(null);
-    try {
-      await onRemove(server.id);
-      setConfirmingRemove(false);
-    } catch (err) {
-      setRemoveError(getErrorMessage(err, "Unable to remove server"));
-    } finally {
-      setIsRemoving(false);
-    }
-  };
-
+  const handleRemove = () => void removeMutation.mutate(server.id);
   const clearRemoveFeedback = () => {
     setConfirmingRemove(false);
     setRemoveError(null);
@@ -341,7 +429,7 @@ export function ServerCard({
     <Card
       role="link"
       tabIndex={0}
-      aria-label={`Open ${server.name}`}
+      aria-label={t("Open details for {name}", { name: server.name })}
       onClick={handleCardClick}
       onKeyDown={handleCardKeyDown}
       className={cn(
@@ -367,6 +455,7 @@ export function ServerCard({
               <ServerAvatar isRunning={isRunning} isError={isError} compact={isCompact} />
               <ServerIdentity
                 server={server}
+                health={health}
                 commandPreview={commandPreview}
                 displayStatus={displayStatus}
                 compact={isCompact}
@@ -389,13 +478,12 @@ export function ServerCard({
           {removeFeedback && (
             <RemoveFeedbackRow
               feedback={removeFeedback}
+              serverName={server.name}
               onCancel={clearRemoveFeedback}
               onConfirm={() => void handleRemove()}
             />
           )}
-          {isError && server.errorMessage && (
-            <ErrorBanner message={server.errorMessage} variant="mono" className="mt-3" />
-          )}
+          {isError && server.errorMessage && <ServerCardError server={server} />}
         </div>
       </CardContent>
     </Card>

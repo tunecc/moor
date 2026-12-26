@@ -1,5 +1,154 @@
 # moor
 
+## 0.9.6
+
+### Patch Changes
+
+- 7ba9150: Add a tray Lightweight Mode that destroys the main WebView to release resources while keeping the gateway and MCP servers running. Restore the window through Show Window or by disabling the mode; the setting lasts only for the current app run.
+
+## 0.9.5
+
+### Patch Changes
+
+- 8ad7638: 修复部分远程 MCP 服务器（如 Tavily）的 SSE 事件边界解析：支持 CRLF、LF、CR 混合换行，避免 `tools/list` 返回完整数据却被误判为流提前关闭。
+
+## 0.9.4
+
+### Patch Changes
+
+- 远程 MCP Server 启动遇到 HTTP 401 时不再显示笼统的「启动失败」：服务器卡片直接提示「需要授权」并提供就地授权入口，无需进入详情页才能找到授权按钮。
+  - 待完成的授权链接随授权状态一起下发，刷新或切换页面后仍可复制；卡片与详情页新增「复制授权链接」，方便换一个浏览器完成授权
+  - 卡片会显示授权失败的具体原因；授权完成后提示启动服务器以恢复连接
+
+## 0.9.3
+
+### Patch Changes
+
+- Add reusable tool groups and composed profiles, and bind MCP sessions to their profile tool lists.
+  - Automatically start servers required by legacy and composed profiles.
+  - Preserve audit logs on profile deletion and validate profile composition references.
+  - Accept newer MCP protocol versions during handshake and strengthen session negotiation.
+  - Send a User-Agent header during OAuth discovery, registration, and token operations for TradingView compatibility.
+
+## 0.9.2
+
+### Patch Changes
+
+- eac70c0: 为远程 MCP Server 增加 OAuth 授权，支持授权发现、动态或预注册客户端、系统凭据存储、令牌刷新和撤销。
+
+  改进授权生命周期处理：安全配置变更或删除 Server 时清理旧凭据，防止并发请求恢复过期授权；远端撤销失败时保留明确提示。
+
+## 0.9.1
+
+### Patch Changes
+
+- e174cf3: 修复部分远程 MCP 服务无法连接的问题：HTTP 连接优先使用 2025-03-26，校验协商版本，并仅在明确的版本错误下重试旧版本。
+
+  保留启动失败的 HTTP 状态、RPC 错误和 SSE 回退原因；诊断信息递归脱敏并分段限长，避免凭据泄露或首次错误被覆盖。
+
+## 0.9.0
+
+### Minor Changes
+
+- **Curated tool exposure:** Pin tools for direct listing and discover other enabled tools through `moor_search_tools` and `moor_call_tool`. A guided picker helps configure the initial selection.
+- **Profile risk policies:** Review inferred tool risk levels, override classifications, and optionally hide and block destructive tools. User overrides survive rediscovery.
+- **Live tool updates:** Refresh tools without restarting servers. Initialized MCP sessions receive debounced `notifications/tools/list_changed` notifications when the exposed catalog changes.
+- **Audit provenance:** Distinguish direct calls from meta-tool calls, retain policy-denied calls, and report blocked-call counts in insights.
+- **Reliability improvements:** Apply curated-mode transitions atomically, serialize profile governance changes, preserve consistent profile snapshots during concurrent operations, and reject stale discovery results without replacing the current catalog.
+
+### Compatibility Notes
+
+- Existing profiles retain direct listing and advisory risk policies. Database upgrades preserve settings, disabled-tool lists, and audit history.
+- **Tool-call error handling has changed:** Moor-generated errors use `-32001` for upstream timeouts, `-32002` for policy denials, and `-32003` for unavailable servers. Unknown or disabled tools continue to use `-32602`. Downstream JSON-RPC errors retain their original codes and data.
+- Risk classification uses tool names and descriptions and can be corrected manually.
+
+**Full Changelog**: https://github.com/varandrew/moor/compare/v0.8.3...v0.9.0
+
+## 0.8.3
+
+### Patch Changes
+
+- Fix dark-mode readability and theme synchronization in the JSON import editor (#75).
+  - Apply theme-aware text, JSON syntax highlighting, line numbers, placeholders, selections, and diagnostic colors while preserving edits during theme changes.
+  - Serialize settings changes, restore the previous login auto-start state when saving fails, and report runtime synchronization failures without reverting saved settings.
+  - Keep tool calls and audit records associated with the profile and server resolved when each call starts, including calls that overlap a profile switch.
+  - Preserve audit records when a referenced profile or server has been deleted, and improve error feedback when opening server logs.
+
+  Known limitation: secondary selections in multiple-cursor or rectangular-selection mode can still fall below the 4.5:1 text-contrast target in dark mode.
+
+## 0.8.2
+
+### 补丁更新
+
+- 539c55f: 完善论坛反馈中的启动兼容、界面语言、服务健康检查与更新体验，并扩展客户端配置支持
+  - Windows 启动使用解析后的命令路径，支持裸 npx 对应的 .cmd/.bat 文件，并统一大小写不同的 PATH 环境变量
+  - 界面、通知和托盘支持简体中文与英文，默认跟随系统，手动选择可持久化；下游 MCP 原始诊断保留原文
+  - 新增可选主动探活与手动健康检查，默认关闭，连续失败时告警，不自动停止或重启服务；独立超时、忙碌跳过和启动代次校验避免影响正常会话
+  - 探活任务在异步运行时中启动，避免桌面初始化时因缺少 Tokio 上下文而崩溃
+  - 设置页支持手动检查 Moor 最新稳定版，版本比较忽略构建元数据；离线、限流或无效响应明确提示检查失败，更新由用户下载安装
+  - 新增 ZCode、MiniMax Code 配置支持，完善 Pi 原生 MCP、禁用配置、环境变量、工作目录与 SSE 导入兼容，并更新各客户端参考文档
+
+## 0.8.1
+
+### 补丁更新
+
+- 修复并核实 #66–#73，包含 main 已有的 Profile 工具治理与服务状态改进。
+  - 洞察分位数每组只排序一次，减少重复计算；保留本次未合并的四次查询。
+  - Profile 工具治理改为批量读取，保留禁用及未分配服务、禁用工具和名称冲突处理。
+  - 审计日志时间统一为 UTC 固定纳秒精度，历史记录使用事务迁移，列表及洞察窗口统一为 `[from,to)`，非法或逆序时间参数返回 400。
+  - 洞察页移除多余日志列表请求，刷新避免重复失效；工具筛选使用 300ms 防抖。
+  - 时间窗口选择器复用紧凑 Tabs，补充保留策略及洞察边界回归测试。
+  - 确认批量工具更新失败保留选择、成功重试清空选择；验证私网 MCP 请求路径，#73 缺少跨设备复现信息，保持 open。
+
+## 0.8.0
+
+### Minor Changes
+
+- f5fd472: feat(clients): add Claude Desktop, Grok Build and Pi client presets
+  - Client registry adds Claude Desktop (stdio bridged via `npx mcp-remote`), Grok Build (`~/.grok/config.toml`), and Pi (`~/.pi/agent/mcp.json`, requires the community `pi-mcp-adapter` package).
+  - Claude Code preset renamed to `claude-code` with config path corrected to `~/.claude.json`.
+
+- f5fd472: feat(logs): tool-call insights, governance panel and audit log retention
+  - New insights endpoint aggregates tool-call usage by server and tool with error rates, surfaced in a governance view on the logs page.
+  - Profile detail gains a tool governance panel with bulk server-state upsert and clone support.
+  - An audit log retention sweeper now prunes old audit records automatically.
+
+## 0.7.2
+
+### Patch Changes
+
+- c512eb8: feat(config): configuration import and client management enhancements
+  - Client registry now declares a canonical gateway entry name; Kimi Code and dsh pin the entry to `moor-mcp`, so re-importing a client config replaces the handwritten entry instead of registering a second gateway connection.
+  - ConverterPanel loads client snippets dynamically from the API instead of a hardcoded client list, and snippets now expose a stable `clientId`.
+  - ServerCard and ServerDetail surface server status errors more robustly, and a mutation lock prevents concurrent execution of critical operations across hooks.
+  - ConfigImportPanel disables the import button while an import is in progress.
+
+- c512eb8: fix(types): export the `MCP_SESSION_IDLE_TTL_MS` constants from the `@moor/types` package entry (`DEFAULT` / `MIN` / `MAX`), so consumers no longer need to hardcode session idle TTL bounds.
+- 0966c8a: Surface per-server log files for failed MCP server startups. Lifecycle events (start attempt, failure reason, unexpected exit) and redacted stderr (stdio servers only) are now written to `logs/<server-id>.log` under the app data directory, and startup error banners on the server card and detail page include an "Open Logs" button that opens the log file directly (with the full path shown on hover). Also extends credential redaction to URL userinfo (`scheme://user:pass@host`), which applies to both the log files and the existing startup error summaries.
+
+## 0.7.1
+
+### Patch Changes
+
+- e0626d6: feat(gateway): MCP session idle TTL, capacity cap & SSE stream lifetime
+  - Sessions now expire after an idle TTL (new setting `advanced.mcpSessionIdleTtlMs`, default 1h, valid range 5min–24h); validation on POST/GET refreshes liveness and a 60s background sweeper reclaims sessions leaked by crashed clients.
+  - `initialize` beyond 128 concurrent sessions returns HTTP 503 instead of growing unboundedly.
+  - GET SSE keep-alive streams close after a 30min total lifetime; clients reconnect per the Streamable HTTP spec.
+
+  Closes #62
+
+- f548056: Gateway: add Streamable HTTP GET SSE streams and MCP session handling (`Mcp-Session-Id`, DELETE) so Cursor and other Streamable HTTP clients can connect after `initialize` (thanks @835519608!)
+
+## 0.7.0
+
+### Minor Changes
+
+- Gateway: add opt-in "Allow LAN MCP Access" advanced setting — binds 0.0.0.0 and accepts RFC1918 hosts on /mcp for WSL2 (NAT) and LAN clients; /api/\* stays loopback-only
+
+### Patch Changes
+
+- Gateway: fix Windows port fallback after quick restarts — bind with SO_REUSEADDR so the configured port survives TIME_WAIT, keeping MCP client configs stable
+
 ## 0.6.2
 
 ### Patch Changes

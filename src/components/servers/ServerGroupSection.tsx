@@ -24,6 +24,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useTranslation } from "@/contexts/LocaleContext";
 import type { ServerGroup } from "@moor/types";
 
 interface ServerGroupSectionProps {
@@ -88,6 +89,7 @@ export function ServerGroupSection({
   stopAllDisabled = false,
   children,
 }: ServerGroupSectionProps) {
+  const { t } = useTranslation();
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameValue, setRenameValue] = useState(name);
   const [renameBusy, setRenameBusy] = useState(false);
@@ -95,6 +97,10 @@ export function ServerGroupSection({
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [startAllBusy, setStartAllBusy] = useState(false);
   const [stopAllBusy, setStopAllBusy] = useState(false);
+  const moveUpLabel = t("Move {name} up", { name });
+  const moveDownLabel = t("Move {name} down", { name });
+  const renameLabel = t("Rename {name}", { name });
+  const deleteLabel = t("Delete {name}", { name });
 
   const startRename = () => {
     setRenameValue(name);
@@ -162,7 +168,7 @@ export function ServerGroupSection({
           onClick={onToggleCollapse}
           onKeyDown={handleHeaderKeyDown}
           aria-expanded={!collapsed}
-          aria-label={`${collapsed ? "Expand" : "Collapse"} ${name}`}
+          aria-label={t(collapsed ? "Expand {name}" : "Collapse {name}", { name })}
           className={cn(
             "flex items-center gap-2 rounded-lg border border-[var(--fg-08)] bg-surface-200/40 px-3 py-2 cursor-pointer select-none",
           )}
@@ -186,8 +192,8 @@ export function ServerGroupSection({
                 className="h-9 w-9 text-[var(--fg-45)] hover:text-success-muted hover:bg-success-muted/10"
                 disabled={startAllBusy || startAllDisabled}
                 onClick={() => void handleStartAll()}
-                title={`Start all servers in ${name}`}
-                aria-label={`Start all servers in ${name}`}
+                title={t("Start all servers in {name}", { name })}
+                aria-label={t("Start all servers in {name}", { name })}
               >
                 {startAllBusy ? (
                   <Loader2 className="h-[18px] w-[18px] animate-spin" />
@@ -203,8 +209,8 @@ export function ServerGroupSection({
                 className="h-9 w-9 text-[var(--fg-45)] hover:text-error-warm hover:bg-error-warm/10"
                 disabled={stopAllBusy || stopAllDisabled}
                 onClick={() => void handleStopAll()}
-                title={`Stop all servers in ${name}`}
-                aria-label={`Stop all servers in ${name}`}
+                title={t("Stop all servers in {name}", { name })}
+                aria-label={t("Stop all servers in {name}", { name })}
               >
                 {stopAllBusy ? (
                   <Loader2 className="h-[18px] w-[18px] animate-spin" />
@@ -221,8 +227,8 @@ export function ServerGroupSection({
                   className="h-9 w-9"
                   disabled={!canMoveUp}
                   onClick={onMoveUp}
-                  title={`Move ${name} up`}
-                  aria-label={`Move ${name} up`}
+                  title={moveUpLabel}
+                  aria-label={moveUpLabel}
                 >
                   <ArrowUp className="h-5 w-5" />
                 </Button>
@@ -232,8 +238,8 @@ export function ServerGroupSection({
                   className="h-9 w-9"
                   disabled={!canMoveDown}
                   onClick={onMoveDown}
-                  title={`Move ${name} down`}
-                  aria-label={`Move ${name} down`}
+                  title={moveDownLabel}
+                  aria-label={moveDownLabel}
                 >
                   <ArrowDown className="h-5 w-5" />
                 </Button>
@@ -242,8 +248,8 @@ export function ServerGroupSection({
                   size="icon"
                   className="h-9 w-9"
                   onClick={startRename}
-                  title={`Rename ${name}`}
-                  aria-label={`Rename ${name}`}
+                  title={renameLabel}
+                  aria-label={renameLabel}
                 >
                   <Pencil className="h-5 w-5" />
                 </Button>
@@ -252,8 +258,8 @@ export function ServerGroupSection({
                   size="icon"
                   className="h-9 w-9 text-[var(--fg-45)] hover:text-error-warm hover:bg-error-warm/10"
                   onClick={() => setDeleteOpen(true)}
-                  title={`Delete ${name}`}
-                  aria-label={`Delete ${name}`}
+                  title={deleteLabel}
+                  aria-label={deleteLabel}
                 >
                   <Trash2 className="h-5 w-5" />
                 </Button>
@@ -265,7 +271,7 @@ export function ServerGroupSection({
         {collapsed ? (
           count === 0 ? (
             <p className="mt-2 px-3 py-2 font-body text-xs text-[var(--fg-35)]">
-              Empty group — drag a server here.
+              {t("Empty group — drag a server here.")}
             </p>
           ) : null
         ) : (
@@ -277,9 +283,9 @@ export function ServerGroupSection({
       <AlertDialog open={renameOpen} onOpenChange={setRenameOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Rename group</AlertDialogTitle>
+            <AlertDialogTitle>{t("Rename group")}</AlertDialogTitle>
             <AlertDialogDescription>
-              Enter a new name for &ldquo;{name}&rdquo;.
+              {t("Enter a new name for “{name}”.", { name })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <Input
@@ -289,10 +295,10 @@ export function ServerGroupSection({
             onKeyDown={(e) => {
               if (e.key === "Enter") void confirmRename();
             }}
-            aria-label="Group name"
+            aria-label={t("Group name")}
           />
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={renameBusy}>Cancel</AlertDialogCancel>
+            <AlertDialogCancel disabled={renameBusy}>{t("Cancel")}</AlertDialogCancel>
             <AlertDialogAction
               disabled={renameBusy || !renameValue.trim()}
               onClick={(e) => {
@@ -300,7 +306,7 @@ export function ServerGroupSection({
                 void confirmRename();
               }}
             >
-              {renameBusy ? "Saving..." : "Save"}
+              {renameBusy ? t("Saving...") : t("Save")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -310,14 +316,21 @@ export function ServerGroupSection({
       <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete group</AlertDialogTitle>
+            <AlertDialogTitle>{t("Delete group")}</AlertDialogTitle>
             <AlertDialogDescription>
-              Delete &ldquo;{name}&rdquo;? Its {count} server{count === 1 ? "" : "s"} will move to
-              Ungrouped. The servers themselves are not deleted.
+              {count === 1
+                ? t(
+                    "Delete “{name}”? Its {count} server will move to Ungrouped. The servers themselves are not deleted.",
+                    { name, count },
+                  )
+                : t(
+                    "Delete “{name}”? Its {count} servers will move to Ungrouped. The servers themselves are not deleted.",
+                    { name, count },
+                  )}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleteBusy}>Cancel</AlertDialogCancel>
+            <AlertDialogCancel disabled={deleteBusy}>{t("Cancel")}</AlertDialogCancel>
             <AlertDialogAction
               disabled={deleteBusy}
               className="bg-error-warm text-surface-200 hover:bg-error-warm/90"
@@ -326,7 +339,7 @@ export function ServerGroupSection({
                 void confirmDelete();
               }}
             >
-              {deleteBusy ? "Deleting..." : "Delete"}
+              {deleteBusy ? t("Deleting...") : t("Delete")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

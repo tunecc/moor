@@ -1,33 +1,30 @@
 import { useCallback, useState, type SetStateAction } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { api, apiPost, apiPut, apiDelete } from "@/lib/api/client";
+import { api, apiPatch, apiPost, apiPut, apiDelete } from "@/lib/api/client";
 import { routes } from "@/lib/api-routes";
 import { serverKeys } from "@/lib/query-keys";
+import { translateCurrent } from "@/lib/messages";
+import { toast } from "sonner";
 import { useSSEEvent } from "@/contexts/SSEContext";
-import type { Server, ServerDetail, ServerUpdateInput, ToolDetail } from "@moor/types";
+import type { RiskLevel, Server, ServerDetail, ServerUpdateInput, ToolDetail } from "@moor/types";
 import { getErrorMessage } from "@/lib/utils";
 import {
-  applyServerAction,
+  appendServerList,
+  failedTransition,
+  mergeServerStatusDetail,
   mergeServerStatusEvent,
+  optimisticTransition,
+  removeServerList,
   syncUpdatedServerCaches,
   type ServerAction,
+  type ServerPatches,
   type ServerStatusEventPayload,
-} from "./server-patch-utils";
+} from "@/lib/server-status";
 
 type ServerMutationResult = "success" | "failed";
 
-export function useServerList() {
-  const queryClient = useQueryClient();
-
-  const {
-    data: servers = [],
-    isLoading: loading,
-    error,
-  } = useQuery<Server[]>({
-    queryKey: serverKeys.list(),
-    queryFn: ({ signal }) => api<Server[]>(routes.servers.list(), { signal }),
-  });
-
+// 乐观 action 表(list 页与 detail 页共用同一接线)
+export function useServerActionsState() {
   const [serverActions, setServerActions] = useState<Record<string, ServerAction>>({});
 
   const setServerAction = useCallback((id: string, action: ServerAction) => {
@@ -41,6 +38,23 @@ export function useServerList() {
       return next;
     });
   }, []);
+
+  return { serverActions, setServerAction, clearServerAction };
+}
+
+export function useServerList() {
+  const queryClient = useQueryClient();
+
+  const {
+    data: servers = [],
+    isLoading: loading,
+    error,
+  } = useQuery<Server[]>({
+    queryKey: serverKeys.list(),
+    queryFn: ({ signal }) => api<Server[]>(routes.servers.list(), { signal }),
+  });
+
+  const { serverActions, setServerAction, clearServerAction } = useServerActionsState();
 
   const setData = useCallback(
     (updater: SetStateAction<Server[]>) => {
@@ -76,7 +90,7 @@ export function useServerList() {
   return {
     servers,
     loading,
-    error: error?.message ?? null,
+    error: error ? getErrorMessage(error) : null,
     refresh,
     refreshSilently,
     serverActions,
@@ -93,20 +107,14 @@ export function useServerActions(callbacks?: {
   const queryClient = useQueryClient();
   const { setServerAction, clearServerAction } = callbacks ?? {};
 
-  const setServersData = useCallback(
-    (updater: SetStateAction<Server[]>) => {
-      queryClient.setQueryData<Server[]>(serverKeys.list(), (old) => {
-        const prev = old ?? [];
-        return typeof updater === "function" ? updater(prev) : updater;
-      });
-    },
-    [queryClient],
-  );
-
-  const setServerDetailPatch = useCallback(
-    (id: string, patch: Partial<ServerDetail>) => {
+  // 乐观/失败态由 server-status 模块推导，list 与 detail 双通道在此一次应用
+  const applyServerPatches = useCallback(
+    (id: string, patches: ServerPatches) => {
+      queryClient.setQueryData<Server[]>(serverKeys.list(), (prev) =>
+        prev?.map((server) => (server.id === id ? { ...server, ...patches.list } : server)),
+      );
       queryClient.setQueryData<ServerDetail>(serverKeys.detail(id), (prev) =>
-        prev ? { ...prev, ...patch } : prev,
+        prev ? { ...prev, ...patches.detail } : prev,
       );
     },
     [queryClient],
@@ -134,28 +142,21 @@ export function useServerActions(callbacks?: {
       return apiPost<Server>(routes.servers.create(), config);
     },
     onSuccess: (server) => {
-      queryClient.setQueryData<Server[]>(serverKeys.list(), (prev) => [...(prev ?? []), server]);
+      queryClient.setQueryData<Server[]>(serverKeys.list(), (prev) =>
+        appendServerList(prev, server),
+      );
     },
   });
 
   const startServer = useMutation<ServerMutationResult, Error, string>({
     mutationFn: async (id: string) => {
       setServerAction?.(id, "starting");
-      setServersData((prev) => applyServerAction(prev, id, "starting"));
-      setServerDetailPatch(id, { status: "starting", errorMessage: null });
+      applyServerPatches(id, optimisticTransition("starting"));
       try {
         await apiPost(routes.servers.start(id), {});
         return "success";
       } catch (err) {
-        const errorMessage = getErrorMessage(err);
-        setServersData((prev) =>
-          mergeServerStatusEvent(prev, {
-            serverId: id,
-            status: "error",
-            errorMessage,
-          }),
-        );
-        setServerDetailPatch(id, { status: "error", errorMessage });
+        applyServerPatches(id, failedTransition(getErrorMessage(err)));
         return "failed";
       }
     },
@@ -168,21 +169,12 @@ export function useServerActions(callbacks?: {
   const stopServer = useMutation<ServerMutationResult, Error, string>({
     mutationFn: async (id: string) => {
       setServerAction?.(id, "stopping");
-      setServersData((prev) => applyServerAction(prev, id, "stopping"));
-      setServerDetailPatch(id, { errorMessage: null });
+      applyServerPatches(id, optimisticTransition("stopping"));
       try {
         await apiPost(routes.servers.stop(id), {});
         return "success";
       } catch (err) {
-        const errorMessage = getErrorMessage(err);
-        setServersData((prev) =>
-          mergeServerStatusEvent(prev, {
-            serverId: id,
-            status: "error",
-            errorMessage,
-          }),
-        );
-        setServerDetailPatch(id, { status: "error", errorMessage });
+        applyServerPatches(id, failedTransition(getErrorMessage(err)));
         return "failed";
       }
     },
@@ -206,9 +198,7 @@ export function useServerActions(callbacks?: {
       await apiDelete(routes.servers.delete(id));
     },
     onSuccess: (_data, id) => {
-      queryClient.setQueryData<Server[]>(serverKeys.list(), (prev) =>
-        prev?.filter((s) => s.id !== id),
-      );
+      queryClient.setQueryData<Server[]>(serverKeys.list(), (prev) => removeServerList(prev, id));
     },
   });
 
@@ -249,6 +239,40 @@ export function useServerActions(callbacks?: {
   };
 }
 
+/** 对运行中的 Server 重新发现工具：不重启进程，也不中断已连接的 Agent。 */
+export function useRefreshServerTools(serverId: string | undefined) {
+  const queryClient = useQueryClient();
+  const mutation = useMutation({
+    mutationFn: async () => {
+      if (!serverId) throw new Error("Server not found");
+      return apiPost<{ tools: number }>(routes.servers.refreshTools(serverId), {});
+    },
+    onSuccess: () => {
+      if (!serverId) return;
+      void queryClient.invalidateQueries({ queryKey: serverKeys.toolsRoot(serverId) });
+    },
+  });
+  return mutation.mutateAsync;
+}
+
+/** 手动纠正工具风险等级：启发式一定会误判，这是纠错通道。 */
+export function useUpdateToolRisk(serverId: string | undefined) {
+  const queryClient = useQueryClient();
+  const mutation = useMutation({
+    mutationFn: async ({ toolName, riskLevel }: { toolName: string; riskLevel: RiskLevel }) => {
+      if (!serverId) throw new Error("Server not found");
+      await apiPatch(routes.servers.toolRisk(serverId, toolName), { riskLevel });
+      return { toolName, riskLevel };
+    },
+    onSuccess: () => {
+      if (!serverId) return;
+      void queryClient.invalidateQueries({ queryKey: serverKeys.toolsRoot(serverId) });
+      toast.success(translateCurrent("Risk level updated"));
+    },
+  });
+  return mutation.mutateAsync;
+}
+
 export function useServers() {
   const list = useServerList();
   const actions = useServerActions({
@@ -280,9 +304,12 @@ export function useServer(id: string | undefined) {
     enabled: !!id,
   });
 
+  // 与 list 通道共用同一条 SSE 合并规则(此前为 invalidate+refetch)
   useSSEEvent("server:status", (eventData) => {
     if (eventData.serverId === id) {
-      void queryClient.invalidateQueries({ queryKey: serverKeys.detail(id!) });
+      queryClient.setQueryData<ServerDetail>(serverKeys.detail(id!), (prev) =>
+        prev ? mergeServerStatusDetail(prev, eventData) : prev,
+      );
     }
   });
 

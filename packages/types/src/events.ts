@@ -1,5 +1,12 @@
 import type { ServerStatus } from "./server.js";
 import type { Settings } from "./settings.js";
+import type { ServerHealth } from "./health.js";
+import type { ServerAuthorization } from "./authorization.js";
+
+export interface ServerHealthEvent {
+  type: "server:health";
+  data: ServerHealth;
+}
 
 export interface ServerStatusEvent {
   type: "server:status";
@@ -24,15 +31,30 @@ export interface ProfileActivatedEvent {
   };
 }
 
+export interface ToolsChangedEvent {
+  type: "tools:changed";
+  data: {
+    reason: string;
+  };
+}
+
 export interface SettingsChangedEvent {
   type: "settings:changed";
   data: Settings;
 }
 
+export interface ServerAuthorizationEvent {
+  type: "server:authorization";
+  data: ServerAuthorization;
+}
+
 export type MoorEvent =
+  | ServerHealthEvent
   | ServerStatusEvent
+  | ServerAuthorizationEvent
   | ServerToolsEvent
   | ProfileActivatedEvent
+  | ToolsChangedEvent
   | SettingsChangedEvent;
 
 export type MoorEventType = MoorEvent["type"];

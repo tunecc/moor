@@ -1,3 +1,4 @@
+import { useTranslation } from "@/contexts/LocaleContext";
 import { useCallback, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ErrorBanner } from "@/components/shared/ErrorBanner";
@@ -19,6 +20,7 @@ import {
   getStoppableServerIds,
   partitionServersByGroup,
 } from "@/lib/server-groups";
+import { useServerHealth } from "@/hooks/useServerHealth";
 import {
   closestCenter,
   DndContext,
@@ -103,6 +105,16 @@ const groupAwareCollision: CollisionDetection = (args) => {
 };
 
 export function Servers() {
+  const { snapshots } = useServerHealth();
+  const { t } = useTranslation();
+  // 健康徽章只对运行中的服务器有意义:沿用上游单列表时的取法。
+  const healthFor = useCallback(
+    (server: Server) =>
+      server.status === "running"
+        ? snapshots.find((snapshot) => snapshot.serverId === server.id)
+        : undefined,
+    [snapshots],
+  );
   const {
     servers,
     loading,
@@ -303,12 +315,13 @@ export function Servers() {
   return (
     <div className="space-y-6 animate-fade-in-up">
       <PageHeader
-        title="Servers"
-        subtitle="Manage and configure your MCP servers"
+        title={t("Servers")}
+        subtitle={t("Manage and configure your MCP servers")}
         action={
           <div className="flex items-center gap-2">
             <Button variant="outline" onClick={() => void refresh()} disabled={loading}>
-              <RefreshCw className={cn("h-4 w-4 mr-2", loading && "animate-spin")} /> Refresh
+              <RefreshCw className={cn("h-4 w-4 mr-2", loading && "animate-spin")} />
+              {t("Refresh")}
             </Button>
             <Button
               variant="outline"
@@ -317,30 +330,32 @@ export function Servers() {
                 setShowJsonImport(true);
               }}
             >
-              <FileJson className="h-4 w-4 mr-2" /> Import JSON
+              <FileJson className="h-4 w-4 mr-2" />
+              {t("Import JSON")}
             </Button>
             <Button variant="outline" onClick={handleScan}>
-              <ScanSearch className="h-4 w-4 mr-2" /> Scan Configs
+              <ScanSearch className="h-4 w-4 mr-2" />
+              {t("Scan Configs")}
             </Button>
             <Button
               variant="outline"
               onClick={async () => {
                 try {
-                  await createGroup("New Group");
+                  await createGroup(t("New Group"));
                 } catch (err) {
                   setOrderError(err instanceof Error ? err.message : "Unable to create group");
                 }
               }}
               disabled={groupsLoading}
             >
-              <Plus className="h-4 w-4 mr-2" /> Add Group
+              <Plus className="h-4 w-4 mr-2" /> {t("Add Group")}
             </Button>
             <Button
               variant="outline"
               onClick={() => setShowGroupsManager(true)}
-              aria-label="Manage groups"
+              aria-label={t("Manage groups")}
             >
-              Manage Groups
+              {t("Manage Groups")}
             </Button>
             <Button
               onClick={() => {
@@ -348,7 +363,8 @@ export function Servers() {
                 setShowAdd(true);
               }}
             >
-              <Plus className="h-4 w-4 mr-2" /> Add Server
+              <Plus className="h-4 w-4 mr-2" />
+              {t("Add Server")}
             </Button>
           </div>
         }
@@ -410,7 +426,7 @@ export function Servers() {
       {/* Server List */}
       <div className="space-y-2">
         {loading ? (
-          <PageLoading message="Loading servers..." />
+          <PageLoading message={t("Loading servers...")} />
         ) : servers.length === 0 ? (
           <button
             onClick={() => setShowAdd(true)}
@@ -424,9 +440,9 @@ export function Servers() {
               <Plus className="h-5 w-5" />
             </div>
             <div className="text-center">
-              <p className="font-headline text-sm font-medium">Add Your First Server</p>
+              <p className="font-headline text-sm font-medium">{t("Add Your First Server")}</p>
               <p className="font-body text-xs text-[var(--fg-40)] mt-1">
-                Or scan existing configs to import
+                {t("Or scan existing configs to import")}
               </p>
             </div>
           </button>
@@ -442,16 +458,16 @@ export function Servers() {
               <div className="py-10 text-center">
                 <Search className="mx-auto mb-3 h-8 w-8 text-[var(--fg-15)]" />
                 <p className="font-body text-sm text-[var(--fg-35)]">
-                  No servers match “{searchQuery.trim()}”
+                  {t("No servers match “{query}”", { query: searchQuery.trim() })}
                 </p>
                 <Button variant="outline" className="mt-4" onClick={() => setSearchQuery("")}>
-                  Clear search
+                  {t("Clear search")}
                 </Button>
               </div>
             ) : partitions.length === 0 ? (
               <div className="py-10 text-center">
                 <p className="font-body text-sm text-[var(--fg-35)]">
-                  No groups yet. Create one below to organize your servers.
+                  {t("No groups yet. Create one below to organize your servers.")}
                 </p>
               </div>
             ) : (
@@ -465,7 +481,7 @@ export function Servers() {
                     <ServerGroupSection
                       key={partition.id}
                       id={partition.id}
-                      name={partition.name}
+                      name={partition.isUngrouped ? t("Ungrouped") : partition.name}
                       isUngrouped={partition.isUngrouped}
                       count={partition.servers.length}
                       collapsed={isCollapsed(partition.id)}
@@ -517,12 +533,13 @@ export function Servers() {
                     >
                       {partition.servers.length === 0 ? (
                         <p className="px-2 py-3 font-body text-xs text-[var(--fg-35)]">
-                          No servers in this group — drag one here.
+                          {t("No servers in this group — drag one here.")}
                         </p>
                       ) : viewMode === "list" ? (
                         <ServerListView
                           servers={partition.servers}
                           serverActions={serverActions}
+                          healthFor={healthFor}
                           onStart={startServer}
                           onStop={stopServer}
                           onRemove={removeServer}
@@ -531,6 +548,7 @@ export function Servers() {
                         <ServerGridView
                           servers={partition.servers}
                           serverActions={serverActions}
+                          healthFor={healthFor}
                           onStart={startServer}
                           onStop={stopServer}
                           onRemove={removeServer}

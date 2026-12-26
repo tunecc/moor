@@ -2,8 +2,9 @@ use crate::sidecar::db::Database;
 use crate::sidecar::services::event_bus::{EventBus, Evt};
 use crate::sidecar::services::server_manager::ServerManager;
 use crate::tray::menu_state::{
-    build_tray_menu_state, parse_action, TrayAction, TrayMenuState,
+    build_tray_menu_state, parse_action, TrayAction, TrayLabels, TrayLocale, TrayMenuState,
 };
+use crate::MoorState;
 use std::sync::Arc;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -14,6 +15,28 @@ pub mod menu_state;
 
 const TRAY_ID: &str = "moor-tray";
 
+/// What the menu is rendered with: the UI locale pushed through
+/// `sync_runtime_settings`, and whether lightweight mode is on.
+pub(crate) struct TrayContext {
+    locale: TrayLocale,
+    labels: TrayLabels,
+    lightweight: bool,
+}
+
+fn tray_context(app: &AppHandle) -> TrayContext {
+    let state = app.state::<MoorState>();
+    let locale = TrayLocale::parse(&state.get_tray_locale());
+    TrayContext {
+        locale,
+        labels: TrayLabels::for_locale(locale),
+        lightweight: state.get_lightweight_mode(),
+    }
+}
+
+fn app_title(locale: TrayLocale) -> &'static str {
+    crate::localized_app_title(locale == TrayLocale::ZhCn)
+}
+
 pub fn setup(
     app: &AppHandle,
     db: Arc<Database>,
@@ -22,7 +45,7 @@ pub fn setup(
 ) -> Result<(), String> {
     let builder = TrayIconBuilder::with_id(TRAY_ID)
         .show_menu_on_left_click(false)
-        .tooltip("Moor - MCP Manager")
+        .tooltip(app_title(tray_context(app).locale))
         .on_menu_event({
             let server_manager = server_manager.clone();
             let db = db.clone();
@@ -53,16 +76,21 @@ pub fn setup(
                                 sm.get_server(&server_id).await.map(|s| s.status),
                                 Some(status) if status == "running" || status == "starting"
                             );
-                            let result = if should_stop {
+                            // start/stop report different error types now; the
+                            // log line only needs the message.
+                            let result: Result<(), String> = if should_stop {
                                 sm.stop_server(&server_id).await
                             } else {
-                                sm.start_server(&server_id).await
+                                sm.start_server(&server_id)
+                                    .await
+                                    .map_err(|error| error.to_string())
                             };
                             if let Err(e) = result {
                                 eprintln!("tray server action failed: {e}");
                             }
                         });
                     }
+                    Some(TrayAction::ToggleLightweight) => toggle_lightweight_mode(app),
                     None => match event.id.as_ref() {
                         "show" => crate::show_main_window(app),
                         "quit" => app.exit(0),
@@ -136,16 +164,18 @@ pub fn setup(
 pub(crate) fn build_menu(
     app: &AppHandle,
     state: &TrayMenuState,
+    context: &TrayContext,
 ) -> tauri::Result<Menu<tauri::Wry>> {
+    let labels = context.labels;
     let menu = Menu::new(app)?;
-    for line in state.overview_lines() {
+    for line in state.overview_lines(&labels) {
         let item = MenuItem::with_id(app, "overview", line, false, None::<&str>)?;
         menu.append(&item)?;
     }
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     for (label, id, enabled) in [
-        ("Start All Servers", "start-all", state.can_start_all),
-        ("Stop All Servers", "stop-all", state.can_stop_all),
+        (labels.start_all, "start-all", state.can_start_all),
+        (labels.stop_all, "stop-all", state.can_stop_all),
     ] {
         let item = MenuItem::with_id(app, id, label, enabled, None::<&str>)?;
         menu.append(&item)?;
@@ -158,31 +188,73 @@ pub(crate) fn build_menu(
         // server name — clicking toggles start/stop, same as before — so the
         // verb prefix is dropped and the running state is visible at a glance.
         let checked = server.status.is_active();
-        let item = CheckMenuItem::with_id(app, format!("server:{}", server.id), &server.name, true, checked, None::<&str>)?;
+        let item = CheckMenuItem::with_id(
+            app,
+            format!("server:{}", server.id),
+            &server.name,
+            true,
+            checked,
+            None::<&str>,
+        )?;
         menu.append(&item)?;
     }
     menu.append(&PredefinedMenuItem::separator(app)?)?;
-    let show = MenuItem::with_id(app, "show", "Show Window", true, None::<&str>)?;
+    // Same order as upstream's own tray: Show Window, Lightweight Mode, Quit.
+    let show = MenuItem::with_id(app, "show", labels.show_window, true, None::<&str>)?;
     menu.append(&show)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Moor", true, None::<&str>)?;
+    let lightweight = CheckMenuItem::with_id(
+        app,
+        "lightweight",
+        labels.lightweight,
+        true,
+        context.lightweight,
+        None::<&str>,
+    )?;
+    menu.append(&lightweight)?;
+    let quit = MenuItem::with_id(app, "quit", labels.quit, true, None::<&str>)?;
     menu.append(&quit)?;
     Ok(menu)
 }
 
-/// Rebuild the tray menu from live DB state and apply it to the tray icon.
-/// Used both for the initial menu at setup and for every event-triggered refresh.
+/// Rebuild the tray menu and tooltip from live DB state and apply them to the
+/// tray icon. Used both for the initial menu at setup and for every refresh.
 pub(crate) fn rebuild_menu(app: &AppHandle, db: &Database) -> Result<(), String> {
+    let context = tray_context(app);
     let state = build_tray_menu_state(db)?;
-    let menu = build_menu(app, &state).map_err(|e| e.to_string())?;
-    app.tray_by_id(TRAY_ID)
-        .ok_or_else(|| "tray icon not found".to_string())?
-        .set_menu(Some(menu))
+    let menu = build_menu(app, &state, &context).map_err(|e| e.to_string())?;
+    let tray = app
+        .tray_by_id(TRAY_ID)
+        .ok_or_else(|| "tray icon not found".to_string())?;
+    tray.set_menu(Some(menu)).map_err(|e| e.to_string())?;
+    tray.set_tooltip(Some(app_title(context.locale)))
         .map_err(|e| e.to_string())
 }
 
-/// Decide whether a domain event should trigger a tray menu rebuild.
-/// All four `Evt` variants change tray-relevant state, so each returns `true`.
-/// The match is exhaustive so a future new `Evt` variant forces an explicit
+/// Re-render the tray from live state. Called when the locale or lightweight mode
+/// changes outside the domain event stream; a no-op until the tray icon exists.
+pub(crate) fn refresh(app: &AppHandle) {
+    if app.tray_by_id(TRAY_ID).is_none() {
+        return;
+    }
+    let db = app.state::<MoorState>().inner.db.clone();
+    if let Err(err) = rebuild_menu(app, &db) {
+        eprintln!("Failed to refresh tray menu: {err}");
+    }
+}
+
+/// Lightweight mode is entered from the tray; unchecking it — or "Show Window",
+/// which goes through `show_main_window` — restores the window.
+fn toggle_lightweight_mode(app: &AppHandle) {
+    if app.state::<MoorState>().get_lightweight_mode() {
+        crate::show_main_window(app);
+    } else {
+        crate::enter_lightweight_mode(app);
+    }
+}
+
+/// Decide whether a domain event should trigger a tray menu rebuild. Only events
+/// that change what the tray shows (server status, profile, settings) do. The
+/// match is exhaustive so a future new `Evt` variant forces an explicit
 /// decision here rather than silently skipping a refresh.
 fn should_refresh_for_event(event: &Evt) -> bool {
     match event {
@@ -190,10 +262,16 @@ fn should_refresh_for_event(event: &Evt) -> bool {
         Evt::ServerTools { .. } => true,
         Evt::ProfileActivated { .. } => true,
         Evt::SettingsChanged { .. } => true,
+        // Health results, authorization state and tool-governance edits leave
+        // status, profile and counts untouched, so they skip the rebuild.
+        Evt::ServerHealth { .. } => false,
+        Evt::ServerAuthorization { .. } => false,
+        Evt::ToolsChanged { .. } => false,
     }
 }
 
-/// Show the main window when hidden, hide it when visible.
+/// Show the main window when hidden, hide it when visible. With the window
+/// destroyed by lightweight mode it is simply not visible, so this restores it.
 pub(crate) fn toggle_main_window(app: &AppHandle) {
     let visible = app
         .get_webview_window("main")
@@ -210,9 +288,11 @@ pub(crate) fn toggle_main_window(app: &AppHandle) {
 mod tests {
     use super::*;
     use crate::sidecar::services::event_bus::Evt;
+    use crate::sidecar::services::server_authorization::AuthorizationSnapshot;
+    use crate::sidecar::services::server_manager::ServerHealthSnapshot;
 
     #[test]
-    fn tray_refreshes_for_all_domain_events() {
+    fn tray_refreshes_for_events_that_change_what_it_shows() {
         assert!(should_refresh_for_event(&Evt::ServerStatus {
             server_id: "s".into(),
             status: "running".into(),
@@ -226,6 +306,32 @@ mod tests {
         }));
         assert!(should_refresh_for_event(&Evt::SettingsChanged {
             settings: serde_json::json!({}),
+        }));
+    }
+
+    #[test]
+    fn tray_skips_events_that_do_not_touch_its_content() {
+        assert!(!should_refresh_for_event(&Evt::ServerHealth {
+            snapshot: ServerHealthSnapshot {
+                server_id: "s".into(),
+                health: Default::default(),
+            },
+        }));
+        assert!(!should_refresh_for_event(&Evt::ServerAuthorization {
+            snapshot: AuthorizationSnapshot {
+                server_id: "s".into(),
+                state: "authorized".into(),
+                can_revoke: false,
+                error_code: None,
+                error_message: None,
+                issuer: None,
+                client_id: None,
+                scopes: vec![],
+                authorization_url: None,
+            },
+        }));
+        assert!(!should_refresh_for_event(&Evt::ToolsChanged {
+            reason: "governance".into(),
         }));
     }
 }

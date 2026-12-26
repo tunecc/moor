@@ -1,6 +1,7 @@
 import { Search, X, List, LayoutGrid } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { useTranslation } from "@/contexts/LocaleContext";
 import { cn } from "@/lib/utils";
 import type { ServerViewMode } from "@/hooks/useServerViewPreferences";
 
@@ -17,6 +18,7 @@ export function ServersToolbar({
   viewMode,
   onViewModeChange,
 }: ServersToolbarProps) {
+  const { t } = useTranslation();
   return (
     <div className="flex items-center gap-2">
       <div className="relative flex-1">
@@ -27,9 +29,9 @@ export function ServersToolbar({
           onKeyDown={(e) => {
             if (e.key === "Escape" && searchQuery) onSearchQueryChange("");
           }}
-          placeholder="Search servers..."
+          placeholder={t("Search servers...")}
           className="h-9 pl-9 pr-9"
-          aria-label="Search servers"
+          aria-label={t("Search servers")}
         />
         {searchQuery ? (
           <Button
@@ -38,8 +40,8 @@ export function ServersToolbar({
             size="icon"
             className="absolute right-1 top-1/2 h-7 w-7 -translate-y-1/2"
             onClick={() => onSearchQueryChange("")}
-            aria-label="Clear search"
-            title="Clear search"
+            aria-label={t("Clear search")}
+            title={t("Clear search")}
           >
             <X className="h-3.5 w-3.5" />
           </Button>
@@ -47,14 +49,14 @@ export function ServersToolbar({
       </div>
       <div
         role="group"
-        aria-label="Server view"
+        aria-label={t("Server view")}
         className="inline-flex h-9 items-center rounded-lg border border-[var(--fg-10)] bg-transparent p-0.5"
       >
         <button
           type="button"
           aria-pressed={viewMode === "list"}
-          aria-label="List view"
-          title="List view"
+          aria-label={t("List view")}
+          title={t("List view")}
           onClick={() => onViewModeChange("list")}
           className={cn(
             "flex h-8 flex-1 items-center justify-center rounded-md px-2.5 transition-colors",
@@ -68,8 +70,8 @@ export function ServersToolbar({
         <button
           type="button"
           aria-pressed={viewMode === "grid"}
-          aria-label="Grid view"
-          title="Grid view"
+          aria-label={t("Grid view")}
+          title={t("Grid view")}
           onClick={() => onViewModeChange("grid")}
           className={cn(
             "flex h-8 flex-1 items-center justify-center rounded-md px-2.5 transition-colors",

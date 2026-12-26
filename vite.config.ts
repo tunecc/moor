@@ -160,7 +160,8 @@ export default defineConfig({
     printWidth: 100,
     tabWidth: 2,
     sortPackageJson: false,
-    ignorePatterns: [],
+    // Comet 的工作流产物和工具文件由 Runtime 持续写入,不参与格式检查;与上面 lint 的忽略范围一致。
+    ignorePatterns: [".agents/**", ".comet/**", "docs/comet/**"],
   },
   plugins: [react(), tailwindcss()],
   define: {

@@ -3,12 +3,13 @@ import { SortableContext, useSortable, rectSortingStrategy } from "@dnd-kit/sort
 import { CSS } from "@dnd-kit/utilities";
 import { ServerCard } from "@/components/servers/ServerCard";
 import { cn } from "@/lib/utils";
-import type { Server } from "@moor/types";
-import type { ServerAction } from "@/hooks/server-patch-utils";
+import type { Server, ServerAction, ServerHealth } from "@moor/types";
 
 interface ServerGridViewProps {
   servers: Server[];
   serverActions: Record<string, ServerAction | undefined>;
+  /** 运行中服务器的健康快照。紧凑卡片不显示健康徽章,保留它与列表视图相同的入参。 */
+  healthFor?: (server: Server) => ServerHealth | undefined;
   onStart: (id: string) => Promise<void>;
   onStop: (id: string) => Promise<void>;
   onRemove: (id: string) => Promise<void>;
@@ -16,12 +17,14 @@ interface ServerGridViewProps {
 
 function SortableGridServerCard({
   server,
+  health,
   action,
   onStart,
   onStop,
   onRemove,
 }: {
   server: Server;
+  health?: ServerHealth;
   action: ServerAction | undefined;
   onStart: (id: string) => Promise<void>;
   onStop: (id: string) => Promise<void>;
@@ -46,6 +49,7 @@ function SortableGridServerCard({
     >
       <ServerCard
         server={server}
+        health={health}
         action={action}
         variant="compact"
         isSorting={isDragging}
@@ -60,6 +64,7 @@ function SortableGridServerCard({
 export function ServerGridView({
   servers,
   serverActions,
+  healthFor,
   onStart,
   onStop,
   onRemove,
@@ -78,6 +83,7 @@ export function ServerGridView({
           <SortableGridServerCard
             key={server.id}
             server={server}
+            health={healthFor?.(server)}
             action={serverActions[server.id]}
             onStart={onStart}
             onStop={onStop}

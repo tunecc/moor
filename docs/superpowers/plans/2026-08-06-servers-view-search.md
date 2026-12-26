@@ -25,10 +25,12 @@
 ### Task 1: View preference helpers + hook
 
 **Files:**
+
 - Create: `src/hooks/useServerViewPreferences.ts`
 - Create: `src/hooks/useServerViewPreferences.test.ts`
 
 **Interfaces:**
+
 - Produces:
   - `export type ServerViewMode = "list" | "grid"`
   - `export function normalizeServerViewMode(value: string | null): ServerViewMode`
@@ -122,10 +124,12 @@ git commit -m "feat(servers): add view mode preference hook"
 ### Task 2: Server list pure helpers (filter + reorder)
 
 **Files:**
+
 - Create: `src/lib/server-list.ts`
 - Create: `src/lib/server-list.test.ts`
 
 **Interfaces:**
+
 - Produces:
   - `export function filterServersByName<T extends { name: string }>(servers: T[], query: string): T[]`
   - `export function getReorderedServers<T extends { id: string }>(servers: T[], activeId: string, overId: string | null | undefined): T[]`
@@ -236,9 +240,11 @@ git commit -m "feat(servers): extract filter and reorder helpers"
 ### Task 3: ServersToolbar
 
 **Files:**
+
 - Create: `src/components/servers/ServersToolbar.tsx`
 
 **Interfaces:**
+
 - Consumes: `ServerViewMode` from `@/hooks/useServerViewPreferences`
 - Produces:
 
@@ -256,6 +262,7 @@ interface ServersToolbarProps {
 Use existing `Input`, `Button`, lucide `Search`, `X`, `List`, `LayoutGrid`.
 
 Behavior:
+
 - Controlled search input, placeholder `Search servers...`
 - Left search icon absolutely positioned
 - Clear button (`X`) when `searchQuery.length > 0`; click clears to `""`
@@ -353,9 +360,11 @@ git commit -m "feat(servers): add servers toolbar with search and view toggle"
 ### Task 4: ServerCard compact variant
 
 **Files:**
+
 - Modify: `src/components/servers/ServerCard.tsx`
 
 **Interfaces:**
+
 - Extends props:
 
 ```ts
@@ -369,6 +378,7 @@ variant?: "full" | "compact"; // default "full"
 - [ ] **Step 1: Add `variant` prop and branch layout**
 
 Minimal approach:
+
 1. Add `variant = "full"` to props
 2. `const isCompact = variant === "compact"`
 3. Conditionally:
@@ -409,19 +419,21 @@ git commit -m "feat(servers): add compact variant to ServerCard"
 ### Task 5: Extract ServerListView and ServerGridView
 
 **Files:**
+
 - Create: `src/components/servers/ServerListView.tsx`
 - Create: `src/components/servers/ServerGridView.tsx`
 - Modify: `src/pages/Servers.tsx` (only if needed to keep build green mid-way; full wiring is Task 6)
 
 **Interfaces:**
+
 - Consumes: `Server`, `ServerAction` map, start/stop/remove/reorder callbacks, helpers from `@/lib/server-list`
 - Produces:
 
 ```ts
 // ServerListView
 interface ServerListViewProps {
-  servers: Server[];           // filtered list for display + sortable items
-  allServers: Server[];        // full list for reorder mapping
+  servers: Server[]; // filtered list for display + sortable items
+  allServers: Server[]; // full list for reorder mapping
   serverActions: Record<string, ServerAction | undefined> | ServerActionMap;
   onStart: (id: string) => Promise<void>;
   onStop: (id: string) => Promise<void>;
@@ -443,13 +455,18 @@ interface ServerGridViewProps {
 - [ ] **Step 1: Implement `ServerListView`**
 
 Move from current `Servers.tsx`:
+
 - `SortableServerCard` (can live in the same file as private function)
 - `DndContext` / sensors / `handleDragEnd`
 
 `handleDragEnd` must call:
 
 ```ts
-const nextServers = getReorderedServers(allServers, String(event.active.id), event.over?.id ? String(event.over.id) : null);
+const nextServers = getReorderedServers(
+  allServers,
+  String(event.active.id),
+  event.over?.id ? String(event.over.id) : null,
+);
 if (nextServers === allServers) return;
 try {
   await onReorder(nextServers);
@@ -463,7 +480,13 @@ Display maps `servers` (filtered). Sortable items: `getServerIds(servers)`.
 - [ ] **Step 2: Implement `ServerGridView`**
 
 ```tsx
-export function ServerGridView({ servers, serverActions, onStart, onStop, onRemove }: ServerGridViewProps) {
+export function ServerGridView({
+  servers,
+  serverActions,
+  onStart,
+  onStop,
+  onRemove,
+}: ServerGridViewProps) {
   return (
     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
       {servers.map((server) => (
@@ -494,9 +517,11 @@ git commit -m "feat(servers): extract list and grid server views"
 ### Task 6: Wire Servers page (toolbar, filter, empty states)
 
 **Files:**
+
 - Modify: `src/pages/Servers.tsx`
 
 **Interfaces:**
+
 - Consumes all prior task exports
 - Page owns: `searchQuery` state, `viewMode` from hook, `filteredServers`, import/add panels, header actions
 
@@ -520,6 +545,7 @@ const showSearchEmpty = showToolbar && filteredServers.length === 0 && hasSearch
 ```
 
 Render order inside page:
+
 1. `PageHeader` (unchanged actions)
 2. `ConfigImportPanel` / `AddServerForm`
 3. `orderError` banner
@@ -536,9 +562,7 @@ Search empty state (inline is fine):
 ```tsx
 <div className="py-10 text-center">
   <Search className="mx-auto mb-3 h-8 w-8 text-[var(--fg-15)]" />
-  <p className="font-body text-sm text-[var(--fg-35)]">
-    No servers match “{searchQuery.trim()}”
-  </p>
+  <p className="font-body text-sm text-[var(--fg-35)]">No servers match “{searchQuery.trim()}”</p>
   <Button variant="outline" className="mt-4" onClick={() => setSearchQuery("")}>
     Clear search
   </Button>
@@ -578,6 +602,7 @@ git commit -m "feat(servers): wire search and list/grid views on Servers page"
 ### Task 7: Manual verification checklist + final polish
 
 **Files:**
+
 - Possibly small fix commits only if bugs found
 
 - [ ] **Step 1: Manual checklist** (dev server if available: `pnpm dev` / `pnpm tauri dev`)
@@ -613,18 +638,18 @@ git commit -m "fix(servers): polish list/grid search UX"
 
 ## Self-Review (plan vs spec)
 
-| Spec requirement | Task |
-|---|---|
-| List/Grid toggle | Task 3, 6 |
-| Persist view mode `moor.servers.viewMode` | Task 1 |
-| Name-only search, session-only query | Task 2, 3, 6 |
-| Toolbar under PageHeader | Task 3, 6 |
-| List full card + DnD | Task 5, 6 |
-| Grid compact, no DnD, 1/2/3 cols | Task 4, 5 |
-| Search empty ≠ zero-server empty | Task 6 |
-| Filtered drag uses full-array id reorder | Task 2, 5 |
-| Split Toolbar/List/Grid/hook | Tasks 1, 3, 5 |
-| No zustand / no backend / no grouping | Global constraints |
-| Tests for normalize + filter + reorder | Tasks 1–2 |
+| Spec requirement                          | Task               |
+| ----------------------------------------- | ------------------ |
+| List/Grid toggle                          | Task 3, 6          |
+| Persist view mode `moor.servers.viewMode` | Task 1             |
+| Name-only search, session-only query      | Task 2, 3, 6       |
+| Toolbar under PageHeader                  | Task 3, 6          |
+| List full card + DnD                      | Task 5, 6          |
+| Grid compact, no DnD, 1/2/3 cols          | Task 4, 5          |
+| Search empty ≠ zero-server empty          | Task 6             |
+| Filtered drag uses full-array id reorder  | Task 2, 5          |
+| Split Toolbar/List/Grid/hook              | Tasks 1, 3, 5      |
+| No zustand / no backend / no grouping     | Global constraints |
+| Tests for normalize + filter + reorder    | Tasks 1–2          |
 
 No intentional placeholders remain. Reorder test expectations must follow existing splice semantics if samples differ.

@@ -56,10 +56,10 @@ describe("ServerListView drag handle", () => {
     expect(renderList("zh-CN")).toContain('title="拖动排序 Tavily"');
   });
 
-  it("renders a selection checkbox without a group selector or move menu", () => {
+  it("does not render a selection checkbox or move menu on server cards", () => {
     const html = renderList("en");
-    expect(html).toContain('role="checkbox"');
-    expect(html).toContain('aria-label="Select Tavily"');
+    expect(html).not.toContain('role="checkbox"');
+    expect(html).not.toContain('aria-label="Select Tavily"');
     expect(html).not.toContain("Move to group");
   });
 
@@ -68,7 +68,6 @@ describe("ServerListView drag handle", () => {
       <ServerListView
         servers={[server]}
         serverActions={{}}
-        selectedIds={new Set(["s1"])}
         dropIndicator={{ serverId: "s1", edge: "after" }}
         onStart={noop}
         onStop={noop}
@@ -76,14 +75,14 @@ describe("ServerListView drag handle", () => {
       />,
       "en",
     );
-    expect(html).toContain('data-selected="true"');
+    expect(html).not.toContain('data-selected="true"');
     expect(html).toContain('data-drop-indicator="after"');
     expect(html).toContain('data-testid="drop-indicator"');
   });
 });
 
-describe("ServerGridView drag handle and selection", () => {
-  it("exposes a drag handle and checkbox on compact cards in the interface language", () => {
+describe("ServerGridView drag handle", () => {
+  it("exposes a drag handle without a checkbox on compact cards in the interface language", () => {
     const html = renderWithProviders(
       <ServerGridView
         servers={[server]}
@@ -95,7 +94,7 @@ describe("ServerGridView drag handle and selection", () => {
       "zh-CN",
     );
     expect(html).toContain('aria-label="拖动排序 Tavily"');
-    expect(html).toContain('aria-label="选择 Tavily"');
+    expect(html).not.toContain('aria-label="选择 Tavily"');
   });
 
   it("renders the grid drop indicator for the target server", () => {

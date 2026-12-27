@@ -4,7 +4,6 @@ import { useTranslation } from "@/contexts/LocaleContext";
 import { useState, type KeyboardEvent, type ReactNode } from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { StatusBadge } from "@/components/shared/StatusBadge";
 import { ErrorBanner } from "@/components/shared/ErrorBanner";
 import { OpenLogButton } from "@/components/servers/OpenLogButton";
@@ -56,39 +55,9 @@ interface ServerCardProps {
   variant?: "full" | "compact";
   dragHandle?: ReactNode;
   isSorting?: boolean;
-  selected?: boolean;
-  onSelectedChange?: (selected: boolean) => void;
   onStart: (id: string) => Promise<void>;
   onStop: (id: string) => Promise<void>;
   onRemove: (id: string) => Promise<void>;
-}
-
-function SelectionCheckbox({
-  serverName,
-  selected,
-  onSelectedChange,
-  compact = false,
-}: {
-  serverName: string;
-  selected: boolean;
-  onSelectedChange?: (selected: boolean) => void;
-  compact?: boolean;
-}) {
-  const { t } = useTranslation();
-  return (
-    <span
-      className="flex shrink-0 items-center"
-      onClick={(event) => event.stopPropagation()}
-      onKeyDown={(event) => event.stopPropagation()}
-    >
-      <Checkbox
-        checked={selected}
-        onCheckedChange={(checked) => onSelectedChange?.(checked === true)}
-        aria-label={t("Select {name}", { name: serverName })}
-        className={compact ? "h-4 w-4" : undefined}
-      />
-    </span>
-  );
 }
 
 function getCommandPreview(server: Server): string {
@@ -403,8 +372,6 @@ export function ServerCard({
   variant = "full",
   dragHandle,
   isSorting,
-  selected = false,
-  onSelectedChange,
   onStart,
   onStop,
   onRemove,
@@ -465,7 +432,6 @@ export function ServerCard({
       aria-label={t("Open details for {name}", { name: server.name })}
       onClick={handleCardClick}
       onKeyDown={handleCardKeyDown}
-      data-selected={selected ? "true" : undefined}
       data-sorting={isSorting ? "true" : undefined}
       className={cn(
         "group cursor-pointer transition-all duration-200 hover:shadow-[rgba(0,0,0,0.04)_0px_12px_40px,rgba(0,0,0,0.02)_0px_0px_16px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cursor-orange/60",
@@ -477,19 +443,12 @@ export function ServerCard({
         isError && "bg-error-warm/[0.02] border-error-warm/10",
         isStarting && "bg-gold/[0.02] border-gold/10",
         isStopping && "bg-gold/[0.02] border-gold/10",
-        selected && "border-cursor-orange/40 bg-cursor-orange/[0.03] ring-1 ring-cursor-orange/30",
       )}
     >
       <CardContent className={isCompact ? "p-3" : "p-4"}>
         <div>
           <div className={cn("flex items-center justify-between", isCompact ? "gap-2" : "gap-3")}>
             <div className={cn("flex items-center min-w-0 flex-1", isCompact ? "gap-2" : "gap-3")}>
-              <SelectionCheckbox
-                serverName={server.name}
-                selected={selected}
-                onSelectedChange={onSelectedChange}
-                compact={isCompact}
-              />
               {dragHandle && (
                 <span onClick={(e) => e.stopPropagation()} className="shrink-0">
                   {dragHandle}

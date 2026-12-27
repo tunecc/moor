@@ -19,7 +19,6 @@ import { ServerListView, type DropIndicator } from "@/components/servers/ServerL
 import { ServerGridView } from "@/components/servers/ServerGridView";
 import { ServerGroupSection, GROUP_ORDER_PREFIX } from "@/components/servers/ServerGroupSection";
 import { ServerGroupsManager } from "@/components/servers/ServerGroupsManager";
-import { ServerBulkActionBar } from "@/components/servers/ServerBulkActionBar";
 import { useServers } from "@/hooks/useServers";
 import { useServerGroups, UNGROUPED_ID } from "@/hooks/useServerGroups";
 import { useCollapsedGroups } from "@/hooks/useCollapsedGroups";
@@ -33,12 +32,9 @@ import {
   getGroupFilterOptions,
   getReorderedGroups,
   getReorderedPartitionServers,
-  getSelectedServers,
-  getSelectionState,
   getStartableServerIds,
   getStoppableServerIds,
   partitionServersByGroup,
-  pruneSelection,
 } from "@/lib/server-groups";
 import {
   closestCenter,
@@ -58,11 +54,10 @@ import {
   sortableKeyboardCoordinates,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
-import { FileJson, GripVertical, Plus, RefreshCw, Search } from "lucide-react";
+import { GripVertical, Plus, Search } from "lucide-react";
 import { cn, getErrorMessage } from "@/lib/utils";
 import { toast } from "sonner";
-import { AddServerForm } from "./servers/AddServerForm";
-import { ConfigImportPanel } from "./servers/ConfigImportPanel";
+import { AddServerPanel } from "./servers/AddServerPanel";
 import type { Server, ServerGroup } from "@moor/types";
 
 // 自定义碰撞检测:优先匹配分区级 `group:<id>` droppable,修复跨组拖拽落点不稳定。
@@ -158,7 +153,6 @@ export function Servers() {
     removeServer,
     reorderServers,
     addServer,
-    refresh,
     serverActions,
     updateServer,
   } = useServers();
@@ -174,12 +168,10 @@ export function Servers() {
   const { viewMode, setViewMode } = useServerViewPreferences();
   const importState = useConfigImport();
 
-  const [showAdd, setShowAdd] = useState(false);
-  const [showImportDrawer, setShowImportDrawer] = useState(false);
+  const [showAddPanel, setShowAddPanel] = useState(false);
   const [showGroupsManager, setShowGroupsManager] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeGroupFilter, setActiveGroupFilter] = useState(ALL_SERVERS_FILTER);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [activeDragId, setActiveDragId] = useState<string | null>(null);
   const [dropTargetPartition, setDropTargetPartition] = useState<string | null>(null);
   const [dropIndicator, setDropIndicator] = useState<DropIndicator | null>(null);
@@ -188,8 +180,6 @@ export function Servers() {
   const [newGroupName, setNewGroupName] = useState("");
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
-  const [bulkPending, setBulkPending] = useState(false);
-  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
 
   const filteredServers = useMemo(
     () => filterServersByName(servers, searchQuery),
@@ -227,18 +217,6 @@ export function Servers() {
     hasSearch &&
     (activePartition?.servers.length ?? 0) === 0;
 
-  const selectedServers = useMemo(
-    () => getSelectedServers(servers, selectedIds),
-    [servers, selectedIds],
-  );
-  const canBulkStart = useMemo(
-    () => getStartableServerIds(selectedServers).length > 0,
-    [selectedServers],
-  );
-  const canBulkStop = useMemo(
-    () => getStoppableServerIds(selectedServers).length > 0,
-    [selectedServers],
-  );
   const activeDragServer = useMemo(
     () => (activeDragId ? servers.find((server) => server.id === activeDragId) : undefined),
     [activeDragId, servers],
@@ -256,15 +234,6 @@ export function Servers() {
     }
   }, [servers, groups, activeGroupFilter]);
 
-  // 服务器被移除后自动从选择集中剔除。
-  useEffect(() => {
-    setSelectedIds((prev) => {
-      const next = pruneSelection(servers, prev);
-      if (next.size === prev.size && [...next].every((id) => prev.has(id))) return prev;
-      return next;
-    });
-  }, [servers]);
-
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
     useSensor(KeyboardSensor, {
@@ -275,9 +244,8 @@ export function Servers() {
   const handleAdd = useCallback(
     async (config: Parameters<typeof addServer>[0]) => {
       await addServer(config);
-      refresh();
     },
-    [addServer, refresh],
+    [addServer],
   );
 
   const handleCreateGroup = useCallback(
@@ -544,123 +512,7 @@ export function Servers() {
     ],
   );
 
-  const toggleServerSelected = useCallback((id: string, checked: boolean) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (checked) next.add(id);
-      else next.delete(id);
-      return next;
-    });
-  }, []);
-
-  const handleToggleGroupSelected = useCallback(
-    (partitionId: string, checked: boolean) => {
-      const partition = partitions.find((item) => item.id === partitionId);
-      if (!partition) return;
-      const ids = partition.servers.map((server) => server.id);
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
-        for (const id of ids) {
-          if (checked) next.add(id);
-          else next.delete(id);
-        }
-        return next;
-      });
-    },
-    [partitions],
-  );
-
-  const handleBulkMove = useCallback(
-    async (targetGroupId: string | null) => {
-      if (bulkPending) return;
-      const ids = selectedServers
-        .filter((server) => (server.groupId ?? null) !== targetGroupId)
-        .map((server) => server.id);
-      if (ids.length === 0) {
-        setSelectedIds(new Set());
-        return;
-      }
-      setBulkPending(true);
-      try {
-        const results = await Promise.allSettled(
-          ids.map((id) => updateServer({ id, updates: { groupId: targetGroupId } })),
-        );
-        const failed = results.find((result) => result.status === "rejected");
-        if (failed && failed.status === "rejected") {
-          toast.error(text(getErrorMessage(failed.reason, t("Unable to move selected servers"))));
-          return;
-        }
-        setSelectedIds(new Set());
-        const groupName =
-          targetGroupId === null
-            ? t("Ungrouped")
-            : (groups.find((group) => group.id === targetGroupId)?.name ?? t("Ungrouped"));
-        toast.success(
-          t("Moved {count} servers to “{group}”", { count: ids.length, group: groupName }),
-        );
-      } finally {
-        setBulkPending(false);
-      }
-    },
-    [bulkPending, selectedServers, updateServer, groups, t, text],
-  );
-
-  const handleBulkStart = useCallback(async () => {
-    if (bulkPending) return;
-    const ids = getStartableServerIds(selectedServers);
-    if (ids.length === 0) return;
-    setBulkPending(true);
-    try {
-      await Promise.all(ids.map((id) => startServer(id)));
-    } finally {
-      setBulkPending(false);
-    }
-  }, [bulkPending, selectedServers, startServer]);
-
-  const handleBulkStop = useCallback(async () => {
-    if (bulkPending) return;
-    const ids = getStoppableServerIds(selectedServers);
-    if (ids.length === 0) return;
-    setBulkPending(true);
-    try {
-      await Promise.all(ids.map((id) => stopServer(id)));
-    } finally {
-      setBulkPending(false);
-    }
-  }, [bulkPending, selectedServers, stopServer]);
-
-  const confirmBulkDelete = useCallback(async () => {
-    if (bulkPending) return;
-    const targets = selectedServers;
-    if (targets.length === 0) {
-      setBulkDeleteOpen(false);
-      return;
-    }
-    setBulkPending(true);
-    const results = await Promise.allSettled(targets.map((server) => removeServer(server.id)));
-    setBulkPending(false);
-    setBulkDeleteOpen(false);
-    const failedIds = targets
-      .filter((_, index) => results[index]?.status === "rejected")
-      .map((server) => server.id);
-    if (failedIds.length > 0) {
-      const failedResult = results.find(
-        (result): result is PromiseRejectedResult => result.status === "rejected",
-      );
-      setSelectedIds(new Set(failedIds));
-      toast.error(text(getErrorMessage(failedResult?.reason, t("Unable to delete some servers"))));
-      return;
-    }
-    setSelectedIds(new Set());
-    toast.success(t("Deleted {count} servers", { count: targets.length }));
-  }, [bulkPending, selectedServers, removeServer, t, text]);
-
-  const clearSelection = useCallback(() => setSelectedIds(new Set()), []);
-
-  const openImportDrawer = () => {
-    setShowAdd(false);
-    setShowImportDrawer(true);
-  };
+  const openAddPanel = () => setShowAddPanel(true);
 
   return (
     <div className="space-y-6 animate-fade-in-up">
@@ -669,14 +521,6 @@ export function Servers() {
         subtitle={t("Manage and configure your MCP servers")}
         action={
           <div className="flex items-center gap-2">
-            <Button variant="outline" onClick={() => void refresh()} disabled={loading}>
-              <RefreshCw className={cn("h-4 w-4 mr-2", loading && "animate-spin")} />
-              {t("Refresh")}
-            </Button>
-            <Button variant="outline" onClick={openImportDrawer}>
-              <FileJson className="h-4 w-4 mr-2" />
-              {t("Import")}
-            </Button>
             <Button variant="outline" onClick={openCreateGroup} disabled={groupsLoading}>
               <Plus className="h-4 w-4 mr-2" /> {t("Add Group")}
             </Button>
@@ -687,20 +531,13 @@ export function Servers() {
             >
               {t("Manage Groups")}
             </Button>
-            <Button
-              onClick={() => {
-                setShowImportDrawer(false);
-                setShowAdd(true);
-              }}
-            >
+            <Button onClick={openAddPanel}>
               <Plus className="h-4 w-4 mr-2" />
               {t("Add Server")}
             </Button>
           </div>
         }
       />
-
-      {showAdd && <AddServerForm onAdd={handleAdd} onClose={() => setShowAdd(false)} />}
 
       <ServerGroupsManager
         open={showGroupsManager}
@@ -714,10 +551,11 @@ export function Servers() {
         onAssignGroup={assignGroupWithToast}
       />
 
-      <ConfigImportPanel
+      <AddServerPanel
         state={importState}
-        open={showImportDrawer}
-        onClose={() => setShowImportDrawer(false)}
+        open={showAddPanel}
+        onClose={() => setShowAddPanel(false)}
+        onAddManual={handleAdd}
       />
 
       {/* New group dialog */}
@@ -767,46 +605,13 @@ export function Servers() {
         </AlertDialogContent>
       </AlertDialog>
 
-      {/* Bulk delete confirmation dialog */}
-      <AlertDialog
-        open={bulkDeleteOpen}
-        onOpenChange={(next) => {
-          if (bulkPending) return;
-          setBulkDeleteOpen(next);
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {t("Delete {count} servers?", { count: selectedServers.length })}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {t("This will permanently remove the selected servers. This cannot be undone.")}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={bulkPending}>{t("Cancel")}</AlertDialogCancel>
-            <AlertDialogAction
-              disabled={bulkPending}
-              className="bg-error-warm text-surface-200 hover:bg-error-warm/90"
-              onClick={(event) => {
-                event.preventDefault();
-                void confirmBulkDelete();
-              }}
-            >
-              {bulkPending ? t("Deleting...") : t("Delete")}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-
       {/* Server List */}
       <div className="space-y-3">
         {loading ? (
           <PageLoading message={t("Loading servers...")} />
         ) : servers.length === 0 ? (
           <button
-            onClick={() => setShowAdd(true)}
+            onClick={openAddPanel}
             className={cn(
               "w-full py-10 rounded-xl border-2 border-dashed border-[var(--fg-12)]",
               "text-[var(--fg-40)] hover:text-cursor-orange hover:border-cursor-orange/30 hover:bg-cursor-orange/[0.02]",
@@ -834,21 +639,6 @@ export function Servers() {
               activeGroupFilter={activeGroupFilter}
               onGroupFilterChange={setActiveGroupFilter}
             />
-
-            {selectedServers.length > 0 && (
-              <ServerBulkActionBar
-                selectedCount={selectedServers.length}
-                groups={groups}
-                canStart={canBulkStart}
-                canStop={canBulkStop}
-                pending={bulkPending}
-                onMoveToGroup={handleBulkMove}
-                onStart={handleBulkStart}
-                onStop={handleBulkStop}
-                onDelete={() => setBulkDeleteOpen(true)}
-                onClearSelection={clearSelection}
-              />
-            )}
 
             {showSearchEmpty ? (
               <div className="py-10 text-center">
@@ -904,11 +694,6 @@ export function Servers() {
                           count={partition.servers.length}
                           collapsed={isCollapsed(partition.id)}
                           onToggleCollapse={() => toggleCollapsed(partition.id)}
-                          selectionState={getSelectionState(partition.servers, selectedIds)}
-                          selectionDisabled={partition.servers.length === 0}
-                          onToggleSelectAll={(selected) =>
-                            handleToggleGroupSelected(partition.id, selected)
-                          }
                           isDropTarget={dropTargetPartition === partition.id}
                           isGroupDragTarget={
                             !partition.isUngrouped && groupDragTargetId === partition.id
@@ -945,8 +730,6 @@ export function Servers() {
                               servers={partition.servers}
                               serverActions={serverActions}
                               healthFor={healthFor}
-                              selectedIds={selectedIds}
-                              onSelectedChange={toggleServerSelected}
                               dropIndicator={dropIndicator}
                               onStart={startServer}
                               onStop={stopServer}
@@ -957,8 +740,6 @@ export function Servers() {
                               servers={partition.servers}
                               serverActions={serverActions}
                               healthFor={healthFor}
-                              selectedIds={selectedIds}
-                              onSelectedChange={toggleServerSelected}
                               dropIndicator={dropIndicator}
                               onStart={startServer}
                               onStop={stopServer}

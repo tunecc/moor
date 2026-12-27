@@ -5,12 +5,9 @@ import {
   getGroupFilterOptions,
   getReorderedGroups,
   getReorderedPartitionServers,
-  getSelectedServers,
-  getSelectionState,
   getStartableServerIds,
   getStoppableServerIds,
   partitionServersByGroup,
-  pruneSelection,
 } from "@/lib/server-groups";
 import { UNGROUPED_ID } from "@/hooks/useServerGroups";
 import type { Server, ServerGroup } from "@moor/types";
@@ -138,22 +135,6 @@ describe("getReorderedGroups", () => {
   it("returns the same array for the original position", () => {
     const groups = [makeGroup("g1", "A", 0), makeGroup("g2", "B", 1)];
     expect(getReorderedGroups(groups, "g1", "g1")).toBe(groups);
-  });
-});
-
-describe("pruneSelection and getSelectionState", () => {
-  it("drops ids of servers that no longer exist", () => {
-    const next = pruneSelection([makeServer("a"), makeServer("b")], new Set(["b", "gone"]));
-    expect([...next]).toEqual(["b"]);
-  });
-
-  it("reports none / some / all and returns selected servers", () => {
-    const servers = [makeServer("a"), makeServer("b")];
-    expect(getSelectionState(servers, new Set())).toBe("none");
-    expect(getSelectionState(servers, new Set(["a"]))).toBe("some");
-    expect(getSelectionState(servers, new Set(["a", "b"]))).toBe("all");
-    expect(getSelectionState([], new Set(["a"]))).toBe("none");
-    expect(getSelectedServers(servers, new Set(["b"])).map((s) => s.id)).toEqual(["b"]);
   });
 });
 

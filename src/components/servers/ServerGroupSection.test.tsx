@@ -7,7 +7,6 @@ import { DndContext } from "@dnd-kit/core";
 import { SortableContext } from "@dnd-kit/sortable";
 import { GROUP_ORDER_PREFIX, ServerGroupSection } from "@/components/servers/ServerGroupSection";
 import { LocaleContext } from "@/contexts/LocaleContext";
-import type { SelectionState } from "@/lib/server-groups";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -21,8 +20,6 @@ interface MountOptions {
   onStopAll?: (() => Promise<void>) | undefined;
   startAllDisabled?: boolean;
   stopAllDisabled?: boolean;
-  selectionState?: SelectionState;
-  selectionDisabled?: boolean;
   isDropTarget?: boolean;
   isGroupDragTarget?: boolean;
   onRename?: (name: string) => Promise<void>;
@@ -44,7 +41,6 @@ afterEach(() => {
 function mount(options: MountOptions = {}) {
   const id = options.isUngrouped ? "__ungrouped__" : "g1";
   const onToggleCollapse = vi.fn();
-  const onToggleSelectAll = vi.fn();
   const onRename = options.onRename ?? noop;
   const onDelete = options.onDelete ?? noop;
   const onStartAll =
@@ -74,9 +70,6 @@ function mount(options: MountOptions = {}) {
               onStopAll={onStopAll}
               startAllDisabled={options.startAllDisabled ?? false}
               stopAllDisabled={options.stopAllDisabled ?? false}
-              selectionState={options.selectionState ?? "none"}
-              selectionDisabled={options.selectionDisabled ?? false}
-              onToggleSelectAll={onToggleSelectAll}
               isDropTarget={options.isDropTarget ?? false}
               isGroupDragTarget={options.isGroupDragTarget ?? false}
             >
@@ -92,7 +85,6 @@ function mount(options: MountOptions = {}) {
   return {
     container,
     onToggleCollapse,
-    onToggleSelectAll,
     onRename,
     onDelete,
     onStartAll,
@@ -187,43 +179,12 @@ describe("ServerGroupSection group actions", () => {
   });
 });
 
-describe("ServerGroupSection selection checkbox", () => {
-  it("toggles group selection without collapsing", () => {
-    const { container, onToggleSelectAll, onToggleCollapse } = mount({ count: 2 });
-    const checkbox = container.querySelector<HTMLElement>(
-      '[role="checkbox"][aria-label="Select all servers in Dev"]',
-    );
-    expect(checkbox).not.toBeNull();
-    expect(checkbox?.getAttribute("aria-checked")).toBe("false");
-    act(() => {
-      checkbox?.click();
-    });
-    expect(onToggleSelectAll).toHaveBeenCalledWith(true);
-    expect(onToggleCollapse).not.toHaveBeenCalled();
-  });
-
-  it("reflects all / some selection states", () => {
-    const all = mount({ count: 2, selectionState: "all" });
-    expect(
-      all.container
-        .querySelector('[role="checkbox"][aria-label="Select all servers in Dev"]')
-        ?.getAttribute("aria-checked"),
-    ).toBe("true");
-
-    const some = mount({ count: 2, selectionState: "some" });
-    expect(
-      some.container
-        .querySelector('[role="checkbox"][aria-label="Select all servers in Dev"]')
-        ?.getAttribute("aria-checked"),
-    ).toBe("mixed");
-  });
-
-  it("disables group selection when there are no matching servers", () => {
-    const { container } = mount({ count: 0, selectionDisabled: true });
-    const checkbox = container.querySelector<HTMLButtonElement>(
-      '[role="checkbox"][aria-label="Select all servers in Dev"]',
-    );
-    expect(checkbox?.disabled).toBe(true);
+describe("ServerGroupSection has no selection checkbox", () => {
+  it("does not render a select-all checkbox in named or ungrouped headers", () => {
+    const named = mount({ count: 2 });
+    expect(named.container.querySelector('[role="checkbox"]')).toBeNull();
+    const ungrouped = mount({ isUngrouped: true, count: 2 });
+    expect(ungrouped.container.querySelector('[role="checkbox"]')).toBeNull();
   });
 });
 
@@ -245,9 +206,6 @@ describe("ServerGroupSection header row collapse", () => {
       getStopAllButton(container)?.click();
       container
         .querySelector<HTMLButtonElement>('button[aria-label="Drag to reorder Dev"]')
-        ?.click();
-      container
-        .querySelector<HTMLElement>('[role="checkbox"][aria-label="Select all servers in Dev"]')
         ?.click();
       container
         .querySelector<HTMLButtonElement>('button[aria-label="More actions for Dev"]')
@@ -383,9 +341,7 @@ describe("ServerGroupSection locale", () => {
     expect(container.querySelector('button[title="停止 Dev 中的全部服务器"]')).not.toBeNull();
     expect(container.querySelector('button[aria-label="拖动排序 Dev"]')).not.toBeNull();
     expect(container.querySelector('button[aria-label="更多操作 Dev"]')).not.toBeNull();
-    expect(
-      container.querySelector('[role="checkbox"][aria-label="选择 Dev 中全部服务器"]'),
-    ).not.toBeNull();
+    expect(container.querySelector('[role="checkbox"]')).toBeNull();
     expect(container.textContent).not.toContain("Start all servers");
   });
 
@@ -399,9 +355,7 @@ describe("ServerGroupSection locale", () => {
     });
     expect(header(container)?.getAttribute("aria-label")).toBe("展开未分组");
     expect(header(container)?.textContent).toContain("未分组");
-    expect(
-      container.querySelector('[role="checkbox"][aria-label="选择 未分组 中全部服务器"]'),
-    ).not.toBeNull();
+    expect(container.querySelector('[role="checkbox"]')).toBeNull();
   });
 
   it("shows the empty hint and target hint in the interface language", () => {

@@ -18,8 +18,6 @@ export interface ServerGroupFilterOption {
   isUngrouped: boolean;
 }
 
-export type SelectionState = "none" | "some" | "all";
-
 /**
  * 把扁平 server 列表按 group_id 归入分组分区。具名分组按 serverGroup.sortOrder
  * 升序,未分组(Ungrouped)恒在最后。空分组仍保留(展示空状态)。
@@ -85,32 +83,6 @@ export function getReorderedGroups<T extends { id: string }>(
   if (!moved) return groups;
   next.splice(newIndex, 0, moved);
   return next;
-}
-
-/** 把选中 id 收敛到当前仍存在的服务器，避免已移除服务器残留选择。 */
-export function pruneSelection(
-  servers: Pick<Server, "id">[],
-  selectedIds: ReadonlySet<string>,
-): Set<string> {
-  const existing = new Set(servers.map((server) => server.id));
-  return new Set([...selectedIds].filter((id) => existing.has(id)));
-}
-
-export function getSelectedServers(servers: Server[], selectedIds: ReadonlySet<string>): Server[] {
-  return servers.filter((server) => selectedIds.has(server.id));
-}
-
-export function getSelectionState(
-  servers: Pick<Server, "id">[],
-  selectedIds: ReadonlySet<string>,
-): SelectionState {
-  if (servers.length === 0) return "none";
-  let count = 0;
-  for (const server of servers) {
-    if (selectedIds.has(server.id)) count += 1;
-  }
-  if (count === 0) return "none";
-  return count === servers.length ? "all" : "some";
 }
 
 /**

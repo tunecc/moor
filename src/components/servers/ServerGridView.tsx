@@ -1,13 +1,11 @@
-import { useMemo } from "react";
-import { SortableContext, useSortable, rectSortingStrategy } from "@dnd-kit/sortable";
-import { CSS } from "@dnd-kit/utilities";
-import { Button } from "@/components/ui/button";
+import { useMemo, type PointerEvent as ReactPointerEvent } from "react";
+import { SortableContext, useSortable } from "@dnd-kit/sortable";
 import { ServerCard } from "@/components/servers/ServerCard";
-import { useTranslation } from "@/contexts/LocaleContext";
-import { GripVertical } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { Server, ServerAction, ServerHealth } from "@moor/types";
 import type { DropIndicator } from "@/components/servers/ServerListView";
+
+const insertionOnlyStrategy = () => null;
 
 interface ServerGridViewProps {
   servers: Server[];
@@ -37,37 +35,38 @@ function SortableGridServerCard({
   onStop: (id: string) => Promise<void>;
   onRemove: (id: string) => Promise<void>;
 }) {
-  const { t } = useTranslation();
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+  const { listeners, setNodeRef, isDragging } = useSortable({
     id: server.id,
   });
-  const style = {
-    transform: CSS.Transform.toString(transform),
-    transition,
-    zIndex: isDragging ? 10 : undefined,
+
+  const handleCardPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("button, a, input, textarea, select")) return;
+    listeners?.onPointerDown?.(event);
   };
-  const reorderLabel = t("Drag to reorder {name}", { name: server.name });
 
   return (
     <div
       ref={setNodeRef}
-      style={style}
+      onPointerDown={handleCardPointerDown}
       data-server-id={server.id}
       data-drop-indicator={indicator ?? undefined}
-      className={cn("relative", isDragging && "relative")}
+      data-dragging={isDragging ? "true" : undefined}
+      style={{ zIndex: isDragging ? 10 : undefined }}
+      className={cn("relative", isDragging && "cursor-grabbing")}
     >
       {indicator === "before" && (
         <span
           aria-hidden="true"
           data-testid="drop-indicator"
-          className="pointer-events-none absolute -left-1 top-0 bottom-0 z-20 w-0.5 rounded-full bg-cursor-orange"
+          className="pointer-events-none absolute -left-1.5 top-0 bottom-0 z-30 w-1 rounded-full bg-cursor-orange shadow-[0_0_0_3px_rgba(217,119,87,0.14)]"
         />
       )}
       {indicator === "after" && (
         <span
           aria-hidden="true"
           data-testid="drop-indicator"
-          className="pointer-events-none absolute -right-1 top-0 bottom-0 z-20 w-0.5 rounded-full bg-cursor-orange"
+          className="pointer-events-none absolute -right-1.5 top-0 bottom-0 z-30 w-1 rounded-full bg-cursor-orange shadow-[0_0_0_3px_rgba(217,119,87,0.14)]"
         />
       )}
       <ServerCard
@@ -76,19 +75,6 @@ function SortableGridServerCard({
         action={action}
         variant="compact"
         isSorting={isDragging}
-        dragHandle={
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 shrink-0 cursor-grab text-[var(--fg-30)] hover:text-cursor-dark active:cursor-grabbing"
-            title={reorderLabel}
-            aria-label={reorderLabel}
-            {...attributes}
-            {...listeners}
-          >
-            <GripVertical className="h-4 w-4" />
-          </Button>
-        }
         onStart={onStart}
         onStop={onStop}
         onRemove={onRemove}
@@ -109,7 +95,7 @@ export function ServerGridView({
   const ids = useMemo(() => servers.map((s) => s.id), [servers]);
 
   return (
-    <SortableContext items={ids} strategy={rectSortingStrategy}>
+    <SortableContext items={ids} strategy={insertionOnlyStrategy}>
       <div
         className="grid gap-3"
         style={{

@@ -80,7 +80,7 @@ const emptyPreview: ImportPreview = {
   diagnostics: [],
 };
 
-const mounted: Array<{ root: ReturnType<typeof createRoot>; container: HTMLDivElement }> = [];
+const mounted: Array<{ root: ReturnType<typeof createRoot>; mountContainer: HTMLDivElement }> = [];
 
 function TestHost({
   open,
@@ -110,9 +110,9 @@ function mount(open = true, locale: "en" | "zh-CN" = "en") {
   const onClose = vi.fn();
   const onAddManual = vi.fn(async () => undefined);
   const client = new QueryClient();
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root = createRoot(container);
+  const mountContainer = document.createElement("div");
+  document.body.appendChild(mountContainer);
+  const root = createRoot(mountContainer);
   const render = (nextOpen: boolean) => {
     act(() => {
       root.render(
@@ -128,9 +128,10 @@ function mount(open = true, locale: "en" | "zh-CN" = "en") {
     });
   };
   render(open);
-  mounted.push({ root, container });
+  mounted.push({ root, mountContainer });
   const rerenderOpen = (nextOpen: boolean) => render(nextOpen);
-  return { container, onClose, onAddManual, rerenderOpen };
+  // 面板通过 portal 挂载到 document.body，测试查询范围需要覆盖整个 body。
+  return { container: document.body, onClose, onAddManual, rerenderOpen };
 }
 
 beforeEach(() => {
@@ -144,9 +145,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const { root, container } of mounted.splice(0)) {
+  for (const { root, mountContainer } of mounted.splice(0)) {
     act(() => root.unmount());
-    container.remove();
+    mountContainer.remove();
   }
   document.body.innerHTML = "";
 });
@@ -164,6 +165,12 @@ function tab(container: HTMLElement, name: string) {
   return [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
     (candidate) => candidate.textContent?.trim() === name,
   );
+}
+
+function clickTab(container: HTMLElement, name: string) {
+  act(() => {
+    tab(container, name)?.click();
+  });
 }
 
 function buttonByText(root: ParentNode, text: string) {
@@ -189,26 +196,45 @@ function dropFiles(target: HTMLElement, files: File[]) {
 }
 
 describe("AddServerPanel drawer", () => {
-  it("does not render or scan while closed, and scans once per open with a single dialog", async () => {
+  it("does not render while closed, opens on Import JSON without scanning, and scans on each Scan local configs selection", async () => {
     const closed = mount(false);
     expect(closed.container.querySelector('[role="dialog"]')).toBeNull();
     expect(mocks.post).not.toHaveBeenCalled();
 
     closed.rerenderOpen(true);
-    await vi.waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
-    expect(mocks.post).toHaveBeenCalledWith("/api/import/scan", {});
     const dialog = closed.container.querySelector('[role="dialog"]');
     expect(dialog?.getAttribute("aria-modal")).toBe("true");
     expect(dialog?.textContent).toContain("Add Server");
+    expect(tab(closed.container, "Import JSON")?.getAttribute("aria-selected")).toBe("true");
+    expect(mocks.post).not.toHaveBeenCalled();
+
+    clickTab(closed.container, "Scan local configs");
+    await vi.waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
+    expect(mocks.post).toHaveBeenCalledWith("/api/import/scan", {});
+    await vi.waitFor(() => expect(closed.container.textContent).toContain("Alpha"));
 
     closed.rerenderOpen(false);
     closed.rerenderOpen(true);
+    expect(tab(closed.container, "Import JSON")?.getAttribute("aria-selected")).toBe("true");
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    clickTab(closed.container, "Scan local configs");
     await vi.waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(2));
+  });
+
+  it("portals the full-height drawer into document.body", () => {
+    const { container } = mount();
+    const backdrop = container.querySelector<HTMLElement>(
+      '[data-testid="add-server-panel-backdrop"]',
+    );
+    const panel = container.querySelector<HTMLElement>('[data-testid="add-server-panel"]');
+    expect(backdrop?.parentElement).toBe(document.body);
+    expect(backdrop?.className).toContain("fixed");
+    expect(backdrop?.className).toContain("inset-0");
+    expect(panel?.className).toContain("h-full");
   });
 
   it("closes via close button, backdrop click and Escape", async () => {
     const { container, onClose } = mount();
-    await vi.waitFor(() => expect(mocks.post).toHaveBeenCalled());
 
     act(() => {
       buttonByText(container, "Close")?.click();
@@ -238,6 +264,7 @@ describe("AddServerPanel drawer", () => {
         }),
     );
     const { container } = mount();
+    clickTab(container, "Scan local configs");
     expect(container.textContent).toContain("Scanning local configs...");
     expect(buttonByText(container, "Import Selected (0)")?.disabled).toBe(true);
 
@@ -256,6 +283,7 @@ describe("AddServerPanel drawer", () => {
 
   it("disables import while rescanning with an existing selection and re-enables after success", async () => {
     const { container } = mount();
+    clickTab(container, "Scan local configs");
     await vi.waitFor(() => expect(container.textContent).toContain("Alpha"));
     expect(buttonByText(container, "Import Selected (2)")?.disabled).toBe(false);
 
@@ -282,6 +310,7 @@ describe("AddServerPanel drawer", () => {
 
   it("renders unified preview sections with counts, duplicate reason, unsupported info and static auth warning", async () => {
     const { container } = mount();
+    clickTab(container, "Scan local configs");
     await vi.waitFor(() => expect(container.textContent).toContain("Alpha"));
 
     expect(container.textContent).toContain("Scanned: 4");
@@ -308,6 +337,7 @@ describe("AddServerPanel drawer", () => {
 
   it("filters preview rows by search and keeps selection while toggling select all", async () => {
     const { container } = mount();
+    clickTab(container, "Scan local configs");
     await vi.waitFor(() => expect(container.textContent).toContain("Alpha"));
     expect(buttonByText(container, "Import Selected (2)")).toBeDefined();
 
@@ -353,14 +383,10 @@ describe("AddServerPanel drawer", () => {
     expect(selectAll()?.getAttribute("aria-checked")).toBe("mixed");
   });
 
-  it("switches to Paste JSON, parses with the existing endpoint, and resets preview when switching sources", async () => {
+  it("defaults to Import JSON editor, parses with the existing endpoint, and rescans when entering Scan local configs", async () => {
     const { container } = mount();
-    await vi.waitFor(() => expect(container.textContent).toContain("Alpha"));
-
-    act(() => {
-      tab(container, "Paste JSON")?.click();
-    });
-    expect(container.textContent).not.toContain("Importable (2)");
+    expect(tab(container, "Import JSON")?.getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelector('[aria-label="Import source"]')).toBeNull();
     await vi.waitFor(() => {
       expect(
         container.querySelector<HTMLTextAreaElement>('textarea[aria-label="JSON editor"]'),
@@ -372,11 +398,6 @@ describe("AddServerPanel drawer", () => {
     expect(buttonByText(container, "Preview Import")?.disabled).toBe(true);
 
     act(() => {
-      editor.value = '{"mcpServers":';
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    // React controlled textarea 需要触发 input;直接调用 change 事件-path via native setter
-    act(() => {
       const descriptor = Object.getOwnPropertyDescriptor(
         HTMLTextAreaElement.prototype,
         "value",
@@ -385,6 +406,7 @@ describe("AddServerPanel drawer", () => {
       editor.dispatchEvent(new Event("input", { bubbles: true }));
     });
     expect(buttonByText(container, "Preview Import")?.disabled).toBe(true);
+    expect(container.textContent).toContain("JSON");
 
     act(() => {
       const descriptor = Object.getOwnPropertyDescriptor(
@@ -414,21 +436,16 @@ describe("AddServerPanel drawer", () => {
     );
     await vi.waitFor(() => expect(container.textContent).toContain("Importable (1)"));
 
-    // 切回扫描标签:清空预览且不自动重新扫描
-    act(() => {
-      tab(container, "Scan local configs")?.click();
-    });
+    // 切到扫描页签:清空 JSON 预览并自动重新扫描
+    clickTab(container, "Scan local configs");
     expect(container.textContent).not.toContain("Importable (1)");
-    expect(mocks.post).toHaveBeenCalledTimes(1);
-    expect(mocks.post).not.toHaveBeenCalledWith("/api/import/scan", {});
+    expect(container.textContent).toContain("Scanning local configs...");
+    await vi.waitFor(() => expect(mocks.post).toHaveBeenCalledWith("/api/import/scan", {}));
+    await vi.waitFor(() => expect(container.textContent).toContain("Importable (2)"));
   });
 
   it("shows parse errors inline and keeps import disabled", async () => {
     const { container } = mount();
-    await vi.waitFor(() => expect(container.textContent).toContain("Alpha"));
-    act(() => {
-      tab(container, "Paste JSON")?.click();
-    });
     await vi.waitFor(() => {
       expect(
         container.querySelector<HTMLTextAreaElement>('textarea[aria-label="JSON editor"]'),
@@ -460,7 +477,6 @@ describe("AddServerPanel drawer", () => {
 
   it("drag-and-drop JSON file: shows overlay, loads content into JSON tab and parses; rejects invalid drops", async () => {
     const { container } = mount();
-    await vi.waitFor(() => expect(container.textContent).toContain("Alpha"));
     const dialog = container.querySelector<HTMLElement>('[data-testid="add-server-panel"]')!;
     const jsonFile = {
       name: "config.json",
@@ -493,6 +509,7 @@ describe("AddServerPanel drawer", () => {
       }),
     );
     expect(container.querySelector('[data-testid="file-drop-overlay"]')).toBeNull();
+    expect(tab(container, "Import JSON")?.getAttribute("aria-selected")).toBe("true");
     await vi.waitFor(() => {
       expect(
         container.querySelector<HTMLTextAreaElement>('textarea[aria-label="JSON editor"]')?.value,
@@ -521,7 +538,6 @@ describe("AddServerPanel drawer", () => {
 
   it("hides the file drop overlay on drag leave and drag cancel", async () => {
     const { container } = mount();
-    await vi.waitFor(() => expect(container.textContent).toContain("Alpha"));
     const dialog = container.querySelector<HTMLElement>('[data-testid="add-server-panel"]')!;
     const jsonFile = { name: "config.json", text: async () => "{}" } as unknown as File;
 
@@ -542,6 +558,7 @@ describe("AddServerPanel drawer", () => {
 
   it("imports only selected new candidates, reports counts, closes and refreshes", async () => {
     const { container, onClose } = mount();
+    clickTab(container, "Scan local configs");
     await vi.waitFor(() => expect(container.textContent).toContain("Alpha"));
     mocks.post.mockClear();
     mocks.post.mockResolvedValueOnce({ imported: ["Alpha"], skipped: [] });
@@ -559,6 +576,7 @@ describe("AddServerPanel drawer", () => {
 
   it("keeps the drawer open with an inline error and selection when import fails", async () => {
     const { container, onClose } = mount();
+    clickTab(container, "Scan local configs");
     await vi.waitFor(() => expect(container.textContent).toContain("Alpha"));
     mocks.post.mockRejectedValueOnce(new Error("Import failed"));
 
@@ -578,6 +596,7 @@ describe("AddServerPanel drawer", () => {
       unsupported: [scanPreview.unsupported[0]],
     });
     const { container } = mount();
+    clickTab(container, "Scan local configs");
     await vi.waitFor(() =>
       expect(container.textContent).toContain("Scanned 2 configs. No new servers found."),
     );
@@ -589,29 +608,41 @@ describe("AddServerPanel drawer", () => {
   it("shows an empty hint when the preview has no rows at all", async () => {
     mocks.post.mockResolvedValue({ ...emptyPreview, scanned: 0 });
     const { container } = mount();
+    clickTab(container, "Scan local configs");
     await vi.waitFor(() => expect(container.textContent).toContain("No importable servers found."));
   });
 
   it("localizes the drawer in Chinese", async () => {
     const { container } = mount(true, "zh-CN");
+    const tabLabels = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].map(
+      (candidate) => candidate.textContent?.trim(),
+    );
+    expect(tabLabels).toEqual(["导入 JSON 文件", "手动添加", "扫描本机配置"]);
+    expect(tab(container, "导入 JSON 文件")?.getAttribute("aria-selected")).toBe("true");
+    clickTab(container, "扫描本机配置");
     await vi.waitFor(() => expect(container.textContent).toContain("Alpha"));
     expect(container.textContent).toContain("添加服务器");
     expect(container.textContent).toContain("导入所选（2）");
     expect(container.textContent).toContain("本地已存在同名服务器。");
     expect(container.textContent).toContain("已跳过重复（1）");
-    expect(tab(container, "扫描本机配置")).toBeDefined();
-    expect(tab(container, "粘贴 JSON")).toBeDefined();
-    expect(tab(container, "导入 JSON")?.getAttribute("aria-selected")).toBe("true");
-    expect(tab(container, "手动添加")).toBeDefined();
+    expect(tab(container, "扫描本机配置")?.getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelector('[aria-label="Import source"]')).toBeNull();
+    expect(container.textContent).not.toContain("粘贴 JSON");
   });
 });
 
 describe("AddServerPanel mode tabs and manual add", () => {
-  it("defaults to Import JSON, preserves a manual draft across tabs and guards dirty close", async () => {
+  it("orders Import JSON, Manual add, Scan local configs with Import JSON default, preserves manual draft and guards dirty close", async () => {
     const { container, onClose, rerenderOpen } = mount();
-    await vi.waitFor(() => expect(mocks.post).toHaveBeenCalled());
+    const tabLabels = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].map(
+      (candidate) => candidate.textContent?.trim(),
+    );
+    expect(tabLabels).toEqual(["Import JSON", "Manual add", "Scan local configs"]);
     expect(tab(container, "Import JSON")?.getAttribute("aria-selected")).toBe("true");
     expect(tab(container, "Manual add")?.getAttribute("aria-selected")).toBe("false");
+    expect(tab(container, "Scan local configs")?.getAttribute("aria-selected")).toBe("false");
+    expect(container.querySelector('textarea[aria-label="JSON editor"]')).not.toBeNull();
+    expect(mocks.post).not.toHaveBeenCalled();
 
     act(() => {
       tab(container, "Manual add")?.click();
@@ -627,6 +658,7 @@ describe("AddServerPanel mode tabs and manual add", () => {
       tab(container, "Import JSON")?.click();
     });
     expect(tab(container, "Import JSON")?.getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelector('textarea[aria-label="JSON editor"]')).not.toBeNull();
     act(() => {
       tab(container, "Manual add")?.click();
     });
@@ -674,7 +706,6 @@ describe("AddServerPanel mode tabs and manual add", () => {
 
   it("submits the manual form through onAddManual and closes the panel", async () => {
     const { container, onClose, onAddManual } = mount();
-    await vi.waitFor(() => expect(mocks.post).toHaveBeenCalled());
 
     act(() => {
       tab(container, "Manual add")?.click();
@@ -707,7 +738,6 @@ describe("AddServerPanel mode tabs and manual add", () => {
 
   it("does not show the import drop overlay on the manual tab", async () => {
     const { container } = mount();
-    await vi.waitFor(() => expect(mocks.post).toHaveBeenCalled());
     act(() => {
       tab(container, "Manual add")?.click();
     });

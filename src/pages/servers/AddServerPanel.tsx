@@ -1,4 +1,5 @@
 import { ErrorBanner } from "@/components/shared/ErrorBanner";
+import { createPortal } from "react-dom";
 import { UnsavedChangesDialog } from "@/components/shared/UnsavedChangesDialog";
 import { useTranslation } from "@/contexts/LocaleContext";
 import {
@@ -47,7 +48,7 @@ const JSON_IMPORT_PLACEHOLDER = `{
 
 type ImportState = ReturnType<typeof useConfigImport>;
 
-type AddServerMode = "import" | "manual";
+type AddServerMode = "scan" | "manual" | "json";
 
 interface AddServerPanelProps {
   state: ImportState;
@@ -81,7 +82,6 @@ function ScannedRowMeta({
 export function AddServerPanel({ state, open, onClose, onAddManual }: AddServerPanelProps) {
   const { t, text } = useTranslation();
   const {
-    sourceTab,
     setSourceTab,
     resetForOpen,
     scanCandidates,
@@ -111,13 +111,12 @@ export function AddServerPanel({ state, open, onClose, onAddManual }: AddServerP
     selectImports,
   } = state;
 
-  const [mode, setMode] = useState<AddServerMode>("import");
+  const [mode, setMode] = useState<AddServerMode>("json");
   const [manualDirty, setManualDirty] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
   const [fileDragActive, setFileDragActive] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
   const dragDepth = useRef(0);
-  const autoScanRef = useRef(false);
 
   const closePanelImmediately = useCallback(() => {
     setManualDirty(false);
@@ -135,8 +134,7 @@ export function AddServerPanel({ state, open, onClose, onAddManual }: AddServerP
 
   useEffect(() => {
     if (!open) {
-      autoScanRef.current = false;
-      setMode("import");
+      setMode("json");
       setManualDirty(false);
       setDiscardOpen(false);
       setFileDragActive(false);
@@ -144,11 +142,8 @@ export function AddServerPanel({ state, open, onClose, onAddManual }: AddServerP
       dragDepth.current = 0;
       return;
     }
-    if (autoScanRef.current) return;
-    autoScanRef.current = true;
     resetForOpen();
-    void scan();
-  }, [open, resetForOpen, scan]);
+  }, [open, resetForOpen]);
 
   useEffect(() => {
     if (!open) return;
@@ -224,27 +219,27 @@ export function AddServerPanel({ state, open, onClose, onAddManual }: AddServerP
   };
 
   const handleDragEnter = (event: DragEvent<HTMLDivElement>) => {
-    if (mode !== "import" || !event.dataTransfer?.types?.includes("Files")) return;
+    if (mode === "manual" || !event.dataTransfer?.types?.includes("Files")) return;
     event.preventDefault();
     dragDepth.current += 1;
     setFileDragActive(true);
   };
 
   const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
-    if (mode !== "import" || !event.dataTransfer?.types?.includes("Files")) return;
+    if (mode === "manual" || !event.dataTransfer?.types?.includes("Files")) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = "copy";
   };
 
   const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
-    if (mode !== "import") return;
+    if (mode === "manual") return;
     event.preventDefault();
     dragDepth.current = Math.max(0, dragDepth.current - 1);
     if (dragDepth.current === 0) setFileDragActive(false);
   };
 
   const handleDrop = async (event: DragEvent<HTMLDivElement>) => {
-    if (mode !== "import") return;
+    if (mode === "manual") return;
     event.preventDefault();
     resetFileDrag();
     setFileError(null);
@@ -262,6 +257,7 @@ export function AddServerPanel({ state, open, onClose, onAddManual }: AddServerP
     }
     try {
       const content = await file.text();
+      setMode("json");
       await loadJsonFileContent(content);
     } catch {
       setFileError(t("Unable to read the dropped file."));
@@ -285,15 +281,21 @@ export function AddServerPanel({ state, open, onClose, onAddManual }: AddServerP
     setFileError(null);
     dragDepth.current = 0;
     setFileDragActive(false);
+    if (nextMode === "scan") {
+      setSourceTab("scan");
+      void scan();
+    } else if (nextMode === "json") {
+      setSourceTab("json");
+    }
     setMode(nextMode);
   };
 
   if (!open) return null;
 
-  return (
+  return createPortal(
     <div
       data-testid="add-server-panel-backdrop"
-      className="fixed inset-0 z-50 flex justify-end bg-black/30"
+      className="fixed inset-0 z-50 flex justify-end bg-black/30 animate-fade-in"
       onClick={(event) => {
         if (event.target === event.currentTarget) requestClose();
       }}
@@ -303,13 +305,13 @@ export function AddServerPanel({ state, open, onClose, onAddManual }: AddServerP
         aria-modal="true"
         aria-labelledby="add-server-panel-title"
         data-testid="add-server-panel"
-        className="relative flex h-full w-full max-w-xl flex-col border-l border-[var(--fg-10)] bg-surface-100 shadow-2xl animate-slide-in-right"
+        className="relative flex h-full w-full max-w-2xl flex-col border-l border-[var(--fg-10)] bg-surface-100 shadow-2xl animate-slide-in-right"
         onDragEnter={handleDragEnter}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={(event) => void handleDrop(event)}
       >
-        {fileDragActive && mode === "import" && (
+        {fileDragActive && mode !== "manual" && (
           <div
             data-testid="file-drop-overlay"
             className="absolute inset-0 z-40 flex flex-col items-center justify-center gap-3 border-2 border-dashed border-cursor-orange/60 bg-surface-100/95 text-cursor-dark"
@@ -344,81 +346,35 @@ export function AddServerPanel({ state, open, onClose, onAddManual }: AddServerP
             aria-label={t("Add server mode")}
             className="inline-flex items-center rounded-lg border border-[var(--fg-10)] bg-surface-200/40 p-0.5"
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "import"}
-              onClick={() => switchMode("import")}
-              className={cn(
-                "rounded-md px-3 py-1.5 font-body text-xs transition-colors",
-                mode === "import"
-                  ? "bg-cursor-orange text-surface-200"
-                  : "text-[var(--fg-50)] hover:bg-[var(--fg-06)]",
-              )}
-            >
-              {t("Import JSON")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "manual"}
-              onClick={() => switchMode("manual")}
-              className={cn(
-                "rounded-md px-3 py-1.5 font-body text-xs transition-colors",
-                mode === "manual"
-                  ? "bg-cursor-orange text-surface-200"
-                  : "text-[var(--fg-50)] hover:bg-[var(--fg-06)]",
-              )}
-            >
-              {t("Manual add")}
-            </button>
+            {(
+              [
+                { value: "json", label: t("Import JSON") },
+                { value: "manual", label: t("Manual add") },
+                { value: "scan", label: t("Scan local configs") },
+              ] as const
+            ).map(({ value, label }) => (
+              <button
+                key={value}
+                type="button"
+                role="tab"
+                aria-selected={mode === value}
+                onClick={() => switchMode(value)}
+                className={cn(
+                  "rounded-md px-3 py-1.5 font-body text-xs transition-colors",
+                  mode === value
+                    ? "bg-cursor-orange text-surface-200"
+                    : "text-[var(--fg-50)] hover:bg-[var(--fg-06)]",
+                )}
+              >
+                {label}
+              </button>
+            ))}
           </div>
 
-          <div hidden={mode !== "import"} className="space-y-4">
-            <div
-              role="tablist"
-              aria-label={t("Import source")}
-              className="inline-flex items-center rounded-lg border border-[var(--fg-10)] bg-surface-200/40 p-0.5"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={sourceTab === "scan"}
-                onClick={() => {
-                  setFileError(null);
-                  setSourceTab("scan");
-                }}
-                className={cn(
-                  "rounded-md px-3 py-1.5 font-body text-xs transition-colors",
-                  sourceTab === "scan"
-                    ? "bg-cursor-orange text-surface-200"
-                    : "text-[var(--fg-50)] hover:bg-[var(--fg-06)]",
-                )}
-              >
-                {t("Scan local configs")}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={sourceTab === "json"}
-                onClick={() => {
-                  setFileError(null);
-                  setSourceTab("json");
-                }}
-                className={cn(
-                  "rounded-md px-3 py-1.5 font-body text-xs transition-colors",
-                  sourceTab === "json"
-                    ? "bg-cursor-orange text-surface-200"
-                    : "text-[var(--fg-50)] hover:bg-[var(--fg-06)]",
-                )}
-              >
-                {t("Paste JSON")}
-              </button>
-            </div>
-
+          <div hidden={mode === "manual"} className="space-y-4">
             {fileError && <ErrorBanner message={fileError} />}
 
-            {sourceTab === "scan" ? (
+            {mode === "scan" ? (
               <div className="space-y-3">
                 <div className="flex items-center justify-between gap-3">
                   <p className="font-body text-xs text-[var(--fg-45)]">
@@ -444,7 +400,7 @@ export function AddServerPanel({ state, open, onClose, onAddManual }: AddServerP
                 {!scanPending && scanError && <ErrorBanner message={scanError} />}
                 {!scanPending && !scanError && !importPreview && (
                   <p className="py-3 font-body text-xs text-[var(--fg-40)]">
-                    {t("Scan local configs or paste JSON to preview servers.")}
+                    {t("Scan local configs to preview servers.")}
                   </p>
                 )}
               </div>
@@ -520,7 +476,6 @@ export function AddServerPanel({ state, open, onClose, onAddManual }: AddServerP
 
             {showPreviewSection && (
               <div className="space-y-3 border-t border-[var(--fg-08)] pt-4">
-                {scanError && sourceTab === "json" && <ErrorBanner message={scanError} />}
                 {importPreview && (
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="rounded-full border border-[var(--fg-10)] px-2 py-0.5 font-body text-[11px] text-[var(--fg-50)]">
@@ -721,7 +676,7 @@ export function AddServerPanel({ state, open, onClose, onAddManual }: AddServerP
           </div>
         </div>
 
-        {mode === "import" && (
+        {mode !== "manual" && (
           <div className="space-y-2 border-t border-[var(--fg-08)] px-5 py-4">
             {importError && <ErrorBanner message={importError} />}
             <div className="flex justify-end gap-2">
@@ -747,6 +702,7 @@ export function AddServerPanel({ state, open, onClose, onAddManual }: AddServerP
           onConfirm={closePanelImmediately}
         />
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

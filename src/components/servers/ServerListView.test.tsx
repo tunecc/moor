@@ -47,13 +47,12 @@ function renderList(locale: "en" | "zh-CN") {
   );
 }
 
-describe("ServerListView drag handle", () => {
-  it("labels the drag handle with the server name", () => {
-    expect(renderList("en")).toContain('title="Drag to reorder Tavily"');
-  });
-
-  it("follows the interface language", () => {
-    expect(renderList("zh-CN")).toContain('title="拖动排序 Tavily"');
+describe("ServerListView dragging", () => {
+  it("renders no visible drag handle; the whole card is draggable", () => {
+    const en = renderList("en");
+    expect(en).not.toContain("Drag to reorder");
+    expect(en).toContain('aria-label="Open details for Tavily"');
+    expect(renderList("zh-CN")).not.toContain("拖动排序");
   });
 
   it("does not render a selection checkbox or move menu on server cards", () => {
@@ -81,8 +80,8 @@ describe("ServerListView drag handle", () => {
   });
 });
 
-describe("ServerGridView drag handle", () => {
-  it("exposes a drag handle without a checkbox on compact cards in the interface language", () => {
+describe("ServerGridView dragging", () => {
+  it("renders compact cards without a visible drag handle or selection checkbox", () => {
     const html = renderWithProviders(
       <ServerGridView
         servers={[server]}
@@ -93,8 +92,9 @@ describe("ServerGridView drag handle", () => {
       />,
       "zh-CN",
     );
-    expect(html).toContain('aria-label="拖动排序 Tavily"');
+    expect(html).not.toContain("拖动排序");
     expect(html).not.toContain('aria-label="选择 Tavily"');
+    expect(html).toContain('aria-label="打开 Tavily 的详情"');
   });
 
   it("renders the grid drop indicator for the target server", () => {

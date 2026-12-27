@@ -17,7 +17,7 @@ import { PageLoading } from "@/components/shared/PageLoading";
 import { ServersToolbar } from "@/components/servers/ServersToolbar";
 import { ServerListView, type DropIndicator } from "@/components/servers/ServerListView";
 import { ServerGridView } from "@/components/servers/ServerGridView";
-import { ServerGroupSection, GROUP_ORDER_PREFIX } from "@/components/servers/ServerGroupSection";
+import { ServerGroupSection } from "@/components/servers/ServerGroupSection";
 import { ServerGroupsManager } from "@/components/servers/ServerGroupsManager";
 import { useServers } from "@/hooks/useServers";
 import { useServerGroups, UNGROUPED_ID } from "@/hooks/useServerGroups";
@@ -30,9 +30,10 @@ import {
   ALL_SERVERS_FILTER,
   filterPartitionsByGroup,
   getGroupFilterOptions,
-  getReorderedGroups,
-  getReorderedPartitionServers,
+  getMovedServerOrder,
   getStartableServerIds,
+  type DropEdge,
+  type ServerDropTarget,
   getStoppableServerIds,
   partitionServersByGroup,
 } from "@/lib/server-groups";
@@ -46,15 +47,14 @@ import {
   useSensors,
   type CollisionDetection,
   type DragEndEvent,
+  type DragMoveEvent,
   type DragOverEvent,
   type DragStartEvent,
+  type DropAnimation,
 } from "@dnd-kit/core";
-import {
-  SortableContext,
-  sortableKeyboardCoordinates,
-  verticalListSortingStrategy,
-} from "@dnd-kit/sortable";
-import { GripVertical, Plus, Search } from "lucide-react";
+import { CSS } from "@dnd-kit/utilities";
+import { sortableKeyboardCoordinates } from "@dnd-kit/sortable";
+import { Plus, Search } from "lucide-react";
 import { cn, getErrorMessage } from "@/lib/utils";
 import { toast } from "sonner";
 import { AddServerPanel } from "./servers/AddServerPanel";
@@ -64,27 +64,28 @@ import type { Server, ServerGroup } from "@moor/types";
 //
 // closestCenter 只按几何中心距离选唯一目标,父级 GroupDropArea 与子级 server sortable
 // 共存时子级常胜出,导致从 Ungrouped 拖到分组时落点识别时灵时不灵。这里改为:
-// 1) 拖动分组标题栏(`group-order:` 前缀)时只在可排序分组之间做 closestCenter;
-// 2) 拖动服务器时,光标在某个 server sortable 项矩形内 → 优先返回它们(同组重排/
-//    跨组落到服务器);
-// 3) 否则看光标是否落在 `group:` 前缀的分区级 droppable 内 → 优先返回它(分区头/
+// 1) 光标在某个 server sortable 项矩形内 → 优先返回它们(同组重排/跨组落到服务器);
+// 2) 否则看光标是否落在 `group:` 前缀的分区级 droppable 内 → 优先返回它(分区头/
 //    卡片间空白/空组/折叠分区);
-// 4) 都不命中 → 回退 closestCenter(排除 group-order 容器);
-// 5) 光标坐标缺失(键盘操作等)→ 直接 closestCenter。
+// 3) 都不命中 → 回退 closestCenter;
+// 4) 光标坐标缺失(键盘操作等)→ 直接 closestCenter。
 const GROUP_PREFIX = "group:";
 
-const groupAwareCollision: CollisionDetection = (args) => {
-  const activeId = String(args.active.id);
-  if (activeId.startsWith(GROUP_ORDER_PREFIX)) {
-    const groupContainers = args.droppableContainers.filter((container) =>
-      String(container.id).startsWith(GROUP_ORDER_PREFIX),
-    );
-    return closestCenter({ ...args, droppableContainers: groupContainers });
-  }
+// 松手时在当前位置淡出，而不是飞回起点（跨组移动时飞回起点会与落点脱节）。
+const dragDropAnimation: DropAnimation = {
+  duration: 150,
+  easing: "cubic-bezier(0.2, 0, 0, 1)",
+  keyframes: ({ transform }) => {
+    const base = CSS.Transform.toString(transform.initial) ?? "translate3d(0, 0, 0)";
+    return [
+      { opacity: 1, transform: base },
+      { opacity: 0, transform: `${base} scale(0.97)` },
+    ];
+  },
+};
 
-  const droppableContainers = args.droppableContainers.filter(
-    (container) => !String(container.id).startsWith(GROUP_ORDER_PREFIX),
-  );
+const groupAwareCollision: CollisionDetection = (args) => {
+  const droppableContainers = args.droppableContainers;
   const serverArgs = { ...args, droppableContainers };
   const { pointerCoordinates, droppableRects } = serverArgs;
   if (!pointerCoordinates) {
@@ -173,9 +174,9 @@ export function Servers() {
   const [searchQuery, setSearchQuery] = useState("");
   const [activeGroupFilter, setActiveGroupFilter] = useState(ALL_SERVERS_FILTER);
   const [activeDragId, setActiveDragId] = useState<string | null>(null);
+  const [dragOverlayWidth, setDragOverlayWidth] = useState<number | null>(null);
   const [dropTargetPartition, setDropTargetPartition] = useState<string | null>(null);
   const [dropIndicator, setDropIndicator] = useState<DropIndicator | null>(null);
-  const [groupDragTargetId, setGroupDragTargetId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [newGroupName, setNewGroupName] = useState("");
   const [createBusy, setCreateBusy] = useState(false);
@@ -221,6 +222,12 @@ export function Servers() {
     () => (activeDragId ? servers.find((server) => server.id === activeDragId) : undefined),
     [activeDragId, servers],
   );
+  const dropTargetPartitionName = useMemo(() => {
+    if (!dropTargetPartition) return null;
+    const partition = allPartitions.find((item) => item.id === dropTargetPartition);
+    if (!partition) return null;
+    return partition.isUngrouped ? t("Ungrouped") : partition.name;
+  }, [dropTargetPartition, allPartitions, t]);
 
   // 分组被删除或未分组清空时，重置悬浮的筛选条件。
   useEffect(() => {
@@ -300,6 +307,19 @@ export function Servers() {
     [reorderGroups, t, text],
   );
 
+  const handleReorderServers = useCallback(
+    async (nextServers: Server[]) => {
+      try {
+        await reorderServers(nextServers);
+      } catch (err) {
+        const message = text(getErrorMessage(err, t("Unable to save server order")));
+        toast.error(message);
+        throw err;
+      }
+    },
+    [reorderServers, t, text],
+  );
+
   const openCreateGroup = () => {
     setNewGroupName("");
     setCreateError(null);
@@ -364,41 +384,48 @@ export function Servers() {
 
   const resetDragState = useCallback(() => {
     setActiveDragId(null);
+    setDragOverlayWidth(null);
     setDropTargetPartition(null);
     setDropIndicator(null);
-    setGroupDragTargetId(null);
   }, []);
 
   const handleDragStart = useCallback((event: DragStartEvent) => {
-    setActiveDragId(String(event.active.id));
+    const draggedId = String(event.active.id);
+    const initialRect = event.active.rect?.current?.initial;
+    setActiveDragId(draggedId);
+    setDragOverlayWidth(initialRect?.width ? Math.round(initialRect.width) : 320);
     setDropTargetPartition(null);
     setDropIndicator(null);
-    setGroupDragTargetId(null);
   }, []);
 
-  const handleDragOver = useCallback(
-    (event: DragOverEvent) => {
-      const activeId = String(event.active.id);
+  const getDropEdge = useCallback(
+    (event: DragMoveEvent | DragOverEvent | DragEndEvent, overId: string): DropEdge => {
+      const activeRect = event.active.rect?.current?.translated;
+      const overRect = event.over?.rect;
+      if (!activeRect || !overRect || String(event.over?.id ?? "") !== overId) return "after";
+      if (viewMode === "list") {
+        return activeRect.top + activeRect.height / 2 < overRect.top + overRect.height / 2
+          ? "before"
+          : "after";
+      }
+      return activeRect.left + activeRect.width / 2 < overRect.left + overRect.width / 2
+        ? "before"
+        : "after";
+    },
+    [viewMode],
+  );
+
+  const updateDropState = useCallback(
+    (event: DragMoveEvent | DragOverEvent) => {
+      const draggedId = String(event.active.id);
       const overId = event.over?.id ? String(event.over.id) : null;
       if (!overId) {
         setDropTargetPartition(null);
         setDropIndicator(null);
-        setGroupDragTargetId(null);
         return;
       }
 
-      if (activeId.startsWith(GROUP_ORDER_PREFIX)) {
-        setGroupDragTargetId(
-          overId.startsWith(GROUP_ORDER_PREFIX) && overId !== activeId
-            ? overId.slice(GROUP_ORDER_PREFIX.length)
-            : null,
-        );
-        setDropTargetPartition(null);
-        setDropIndicator(null);
-        return;
-      }
-
-      const activeServer = servers.find((server) => server.id === activeId);
+      const activeServer = servers.find((server) => server.id === draggedId);
       if (!activeServer) return;
       const activePartitionId = groupOf(activeServer);
 
@@ -407,110 +434,119 @@ export function Servers() {
 
       if (overId.startsWith(GROUP_PREFIX)) {
         targetPartition = overId.slice(GROUP_PREFIX.length);
-      } else if (overId !== activeId) {
+      } else if (overId !== draggedId) {
         const overServer = servers.find((server) => server.id === overId);
         if (overServer) {
           const overPartitionId = groupOf(overServer);
-          if (overPartitionId !== activePartitionId) {
-            targetPartition = overPartitionId;
-          } else {
-            const activeRect = event.active.rect.current.translated;
-            const overRect = event.over?.rect;
-            if (activeRect && overRect) {
-              const edge: "before" | "after" =
-                viewMode === "list"
-                  ? activeRect.top + activeRect.height / 2 < overRect.top + overRect.height / 2
-                    ? "before"
-                    : "after"
-                  : activeRect.left + activeRect.width / 2 < overRect.left + overRect.width / 2
-                    ? "before"
-                    : "after";
-              indicator = { serverId: overId, edge };
-            }
-          }
+          if (overPartitionId !== activePartitionId) targetPartition = overPartitionId;
+          // 同组和跨组都显示插入线，让落点位置在视觉上保持一致。
+          indicator = { serverId: overId, edge: getDropEdge(event, overId) };
         }
       }
 
-      setDropTargetPartition(
-        targetPartition && targetPartition !== activePartitionId ? targetPartition : null,
+      const nextTarget =
+        targetPartition && targetPartition !== activePartitionId ? targetPartition : null;
+      setDropTargetPartition((prev) => (prev === nextTarget ? prev : nextTarget));
+      setDropIndicator((prev) =>
+        prev?.serverId === indicator?.serverId && prev?.edge === indicator?.edge ? prev : indicator,
       );
-      setDropIndicator(indicator);
     },
-    [servers, groupOf, viewMode],
+    [servers, groupOf, getDropEdge],
+  );
+
+  const hasServerOrderChanged = useCallback(
+    (nextServers: Server[]) =>
+      nextServers.some((server, index) => server.id !== servers[index]?.id),
+    [servers],
   );
 
   const handleDragEnd = useCallback(
     async (event: DragEndEvent) => {
-      const activeId = String(event.active.id);
+      const draggedId = String(event.active.id);
       const overId = event.over?.id ? String(event.over.id) : null;
+      const indicatorAtDrop = dropIndicator;
       resetDragState();
-      if (!overId || activeId === overId) return;
+      if (!overId || draggedId === overId) return;
 
-      if (activeId.startsWith(GROUP_ORDER_PREFIX)) {
-        if (!overId.startsWith(GROUP_ORDER_PREFIX)) return;
-        const activeGroupId = activeId.slice(GROUP_ORDER_PREFIX.length);
-        const overGroupId = overId.slice(GROUP_ORDER_PREFIX.length);
-        const next = getReorderedGroups(groups, activeGroupId, overGroupId);
-        if (next === groups) return;
-        try {
-          await handleReorderGroups(next);
-        } catch {
-          // HandleReorderGroups 已展示本地化错误 toast。
-        }
-        return;
-      }
-
-      const activeServer = servers.find((server) => server.id === activeId);
+      const activeServer = servers.find((server) => server.id === draggedId);
       if (!activeServer) return;
+      const activePartitionId = groupOf(activeServer);
 
       if (overId.startsWith(GROUP_PREFIX)) {
         const targetPartitionId = overId.slice(GROUP_PREFIX.length);
+        if (targetPartitionId === activePartitionId) return;
         const targetGroupId = targetPartitionId === UNGROUPED_ID ? null : targetPartitionId;
-        if ((activeServer.groupId ?? null) === targetGroupId) return;
-        try {
-          await handleAssignGroup(activeId, targetGroupId);
-        } catch (err) {
-          toast.error(text(getErrorMessage(err, t("Unable to move server"))));
+        const hasOtherTargetServers = servers.some(
+          (server) => server.id !== draggedId && groupOf(server) === targetPartitionId,
+        );
+        const nextServers = hasOtherTargetServers
+          ? getMovedServerOrder(servers, draggedId, targetGroupId, null)
+          : servers;
+        const groupChanged = (activeServer.groupId ?? null) !== targetGroupId;
+        if (groupChanged) {
+          try {
+            await handleAssignGroup(draggedId, targetGroupId);
+          } catch (err) {
+            toast.error(text(getErrorMessage(err, t("Unable to move server"))));
+            return;
+          }
+        }
+        if (nextServers !== servers && hasServerOrderChanged(nextServers)) {
+          try {
+            await reorderServers(nextServers);
+          } catch (err) {
+            toast.error(text(getErrorMessage(err, t("Unable to save server order"))));
+          }
         }
         return;
       }
 
       const overServer = servers.find((server) => server.id === overId);
       if (!overServer) return;
-      const activeGroup = groupOf(activeServer);
-      const overGroup = groupOf(overServer);
+      const targetPartitionId = groupOf(overServer);
+      const targetGroupId = targetPartitionId === UNGROUPED_ID ? null : targetPartitionId;
+      const edge: DropEdge =
+        indicatorAtDrop?.serverId === overId ? indicatorAtDrop.edge : getDropEdge(event, overId);
+      const overInfo: ServerDropTarget = { serverId: overId, edge };
+      const groupChanged = (activeServer.groupId ?? null) !== targetGroupId;
+      const nextServers = getMovedServerOrder(servers, draggedId, targetGroupId, overInfo);
+      if (!groupChanged && nextServers === servers) return;
 
-      if (activeGroup !== overGroup) {
-        const targetGroupId = overGroup === UNGROUPED_ID ? null : overGroup;
-        if ((activeServer.groupId ?? null) === targetGroupId) return;
+      if (groupChanged) {
         try {
-          await handleAssignGroup(activeId, targetGroupId);
+          await handleAssignGroup(draggedId, targetGroupId);
         } catch (err) {
           toast.error(text(getErrorMessage(err, t("Unable to move server"))));
+          return;
         }
-        return;
       }
-
-      const next = getReorderedPartitionServers(servers, activeGroup, activeId, overId);
-      if (next === servers) return;
-      try {
-        await reorderServers(next);
-      } catch (err) {
-        toast.error(text(getErrorMessage(err, t("Unable to save server order"))));
+      if (nextServers !== servers && hasServerOrderChanged(nextServers)) {
+        try {
+          await reorderServers(nextServers);
+        } catch (err) {
+          toast.error(text(getErrorMessage(err, t("Unable to save server order"))));
+        }
       }
     },
     [
-      groups,
       servers,
+      dropIndicator,
       resetDragState,
-      handleReorderGroups,
       handleAssignGroup,
       groupOf,
       reorderServers,
+      getDropEdge,
+      hasServerOrderChanged,
       t,
       text,
     ],
   );
+
+  const serverOverlayHint = dropTargetPartitionName
+    ? t("Release to move to “{name}”", { name: dropTargetPartitionName })
+    : dropIndicator
+      ? t("Release to reposition")
+      : null;
 
   const openAddPanel = () => setShowAddPanel(true);
 
@@ -549,6 +585,7 @@ export function Servers() {
         onDeleteGroup={handleDeleteGroup}
         onReorderGroups={handleReorderGroups}
         onAssignGroup={assignGroupWithToast}
+        onReorderServers={handleReorderServers}
       />
 
       <AddServerPanel
@@ -672,98 +709,105 @@ export function Servers() {
                 sensors={sensors}
                 collisionDetection={groupAwareCollision}
                 onDragStart={handleDragStart}
-                onDragOver={handleDragOver}
+                onDragOver={updateDropState}
+                onDragMove={updateDropState}
                 onDragEnd={(event) => void handleDragEnd(event)}
                 onDragCancel={resetDragState}
                 autoScroll
               >
-                <SortableContext
-                  items={groups.map((group) => `${GROUP_ORDER_PREFIX}${group.id}`)}
-                  strategy={verticalListSortingStrategy}
-                >
-                  <div className="space-y-4">
-                    {visiblePartitions.map((partition) => {
-                      const fullPartition = allPartitions.find((item) => item.id === partition.id);
-                      const scopeServers = fullPartition?.servers ?? partition.servers;
-                      return (
-                        <ServerGroupSection
-                          key={partition.id}
-                          id={partition.id}
-                          name={partition.isUngrouped ? t("Ungrouped") : partition.name}
-                          isUngrouped={partition.isUngrouped}
-                          count={partition.servers.length}
-                          collapsed={isCollapsed(partition.id)}
-                          onToggleCollapse={() => toggleCollapsed(partition.id)}
-                          isDropTarget={dropTargetPartition === partition.id}
-                          isGroupDragTarget={
-                            !partition.isUngrouped && groupDragTargetId === partition.id
-                          }
-                          onRename={(name) => handleRenameGroup(partition.id, name)}
-                          onDelete={() => handleDeleteGroup(partition.id)}
-                          onStartAll={
-                            partition.isUngrouped
-                              ? undefined
-                              : () => void handleStartAll(scopeServers)
-                          }
-                          onStopAll={
-                            partition.isUngrouped
-                              ? undefined
-                              : () => void handleStopAll(scopeServers)
-                          }
-                          startAllDisabled={
-                            partition.isUngrouped
-                              ? true
-                              : getStartableServerIds(scopeServers).length === 0
-                          }
-                          stopAllDisabled={
-                            partition.isUngrouped
-                              ? true
-                              : getStoppableServerIds(scopeServers).length === 0
-                          }
-                        >
-                          {partition.servers.length === 0 ? (
-                            <p className="px-2 py-3 font-body text-xs text-[var(--fg-35)]">
-                              {t("No servers in this group — drag one here.")}
-                            </p>
-                          ) : viewMode === "list" ? (
-                            <ServerListView
-                              servers={partition.servers}
-                              serverActions={serverActions}
-                              healthFor={healthFor}
-                              dropIndicator={dropIndicator}
-                              onStart={startServer}
-                              onStop={stopServer}
-                              onRemove={removeServer}
-                            />
-                          ) : (
-                            <ServerGridView
-                              servers={partition.servers}
-                              serverActions={serverActions}
-                              healthFor={healthFor}
-                              dropIndicator={dropIndicator}
-                              onStart={startServer}
-                              onStop={stopServer}
-                              onRemove={removeServer}
-                            />
-                          )}
-                        </ServerGroupSection>
-                      );
-                    })}
-                  </div>
-                </SortableContext>
-                <DragOverlay dropAnimation={null}>
+                <div className="space-y-4">
+                  {visiblePartitions.map((partition) => {
+                    const fullPartition = allPartitions.find((item) => item.id === partition.id);
+                    const scopeServers = fullPartition?.servers ?? partition.servers;
+                    return (
+                      <ServerGroupSection
+                        key={partition.id}
+                        id={partition.id}
+                        name={partition.isUngrouped ? t("Ungrouped") : partition.name}
+                        isUngrouped={partition.isUngrouped}
+                        count={partition.servers.length}
+                        collapsed={isCollapsed(partition.id)}
+                        onToggleCollapse={() => toggleCollapsed(partition.id)}
+                        isDropTarget={dropTargetPartition === partition.id}
+                        onRename={(name) => handleRenameGroup(partition.id, name)}
+                        onDelete={() => handleDeleteGroup(partition.id)}
+                        onStartAll={
+                          partition.isUngrouped
+                            ? undefined
+                            : () => void handleStartAll(scopeServers)
+                        }
+                        onStopAll={
+                          partition.isUngrouped ? undefined : () => void handleStopAll(scopeServers)
+                        }
+                        startAllDisabled={
+                          partition.isUngrouped
+                            ? true
+                            : getStartableServerIds(scopeServers).length === 0
+                        }
+                        stopAllDisabled={
+                          partition.isUngrouped
+                            ? true
+                            : getStoppableServerIds(scopeServers).length === 0
+                        }
+                      >
+                        {partition.servers.length === 0 ? (
+                          <p className="px-2 py-3 font-body text-xs text-[var(--fg-35)]">
+                            {t("No servers in this group — drag one here.")}
+                          </p>
+                        ) : viewMode === "list" ? (
+                          <ServerListView
+                            servers={partition.servers}
+                            serverActions={serverActions}
+                            healthFor={healthFor}
+                            dropIndicator={dropIndicator}
+                            onStart={startServer}
+                            onStop={stopServer}
+                            onRemove={removeServer}
+                          />
+                        ) : (
+                          <ServerGridView
+                            servers={partition.servers}
+                            serverActions={serverActions}
+                            healthFor={healthFor}
+                            dropIndicator={dropIndicator}
+                            onStart={startServer}
+                            onStop={stopServer}
+                            onRemove={removeServer}
+                          />
+                        )}
+                      </ServerGroupSection>
+                    );
+                  })}
+                </div>
+                <DragOverlay dropAnimation={dragDropAnimation}>
                   {activeDragServer ? (
                     <div
                       data-testid="server-drag-overlay"
-                      className="pointer-events-none flex w-[320px] items-center gap-2 rounded-xl border border-cursor-orange/40 bg-surface-100 px-3 py-2.5 shadow-xl"
+                      style={{ width: dragOverlayWidth ?? 320 }}
+                      className="pointer-events-none cursor-grabbing overflow-hidden rounded-xl border border-cursor-orange/50 bg-surface-100 shadow-[rgba(0,0,0,0.16)_0px_18px_40px] ring-1 ring-cursor-orange/15"
                     >
-                      <GripVertical className="h-4 w-4 shrink-0 text-[var(--fg-30)]" />
-                      <span className="truncate font-headline text-sm font-medium text-cursor-dark">
-                        {activeDragServer.name}
-                      </span>
-                      <span className="ml-auto shrink-0 font-mono text-[10px] uppercase text-[var(--fg-45)]">
-                        {activeDragServer.connectionType}
-                      </span>
+                      <div className="flex items-center gap-2 px-3 py-2.5">
+                        <div className="min-w-0 flex-1">
+                          <span className="block truncate font-headline text-sm font-medium text-cursor-dark">
+                            {activeDragServer.name}
+                          </span>
+                          <span className="block font-mono text-[10px] uppercase text-[var(--fg-45)]">
+                            {activeDragServer.connectionType}
+                          </span>
+                        </div>
+                      </div>
+                      {serverOverlayHint && (
+                        <div
+                          data-testid="drag-overlay-hint"
+                          className="flex items-center gap-1.5 border-t border-cursor-orange/15 bg-cursor-orange/[0.06] px-3 py-1.5 font-body text-xs font-medium text-cursor-orange"
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-cursor-orange"
+                          />
+                          {serverOverlayHint}
+                        </div>
+                      )}
                     </div>
                   ) : null}
                 </DragOverlay>

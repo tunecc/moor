@@ -382,19 +382,13 @@ describe("Servers page drag and drop handlers", () => {
     });
   }
 
-  it("reorders named groups on drop", async () => {
+  it("does not render group reorder drag handles on the servers page", () => {
     data.groups = [group, secondGroup];
     data.servers = [server];
-    mount();
-    expect(dnd.current).not.toBeNull();
-
-    fireDnd("onDragEnd", {
-      active: { id: "group-order:g1" },
-      over: { id: "group-order:g2" },
-    });
-    await vi.waitFor(() => expect(data.reorderGroups).toHaveBeenCalledTimes(1));
-    const next = data.reorderGroups.mock.calls[0]?.[0];
-    expect(next?.map((item) => item.id)).toEqual(["g2", "g1"]);
+    const { container } = mount();
+    expect(container.querySelector('button[aria-label="拖动排序 Ops"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="拖动排序 Dev"]')).toBeNull();
+    expect(data.reorderGroups).not.toHaveBeenCalled();
   });
 
   it("moves a server to a partition when dropped on the group area", async () => {
@@ -408,7 +402,7 @@ describe("Servers page drag and drop handlers", () => {
     expect(data.reorderServers).not.toHaveBeenCalled();
   });
 
-  it("moves a server to the hovered server's group when dropped across groups", async () => {
+  it("moves a server to the hovered server's group without reordering when order is unchanged", async () => {
     data.groups = [group, secondGroup];
     data.servers = [{ ...server, groupId: "g2" }, ungroupedServer];
     mount();
@@ -417,6 +411,67 @@ describe("Servers page drag and drop handlers", () => {
     await vi.waitFor(() => expect(data.updateServer).toHaveBeenCalledTimes(1));
     expect(data.updateServer).toHaveBeenCalledWith({ id: "s2", updates: { groupId: "g2" } });
     expect(data.reorderServers).not.toHaveBeenCalled();
+  });
+
+  it("moves a server across groups and inserts it at the indicated edge", async () => {
+    data.groups = [group, secondGroup];
+    data.servers = [{ ...server, groupId: "g2" }, ungroupedServer];
+    const { container } = mount();
+
+    fireDnd("onDragStart", { active: { id: "s2" } });
+    fireDnd("onDragOver", {
+      active: {
+        id: "s2",
+        rect: { current: { translated: { top: 0, left: 0, width: 100, height: 40 } } },
+      },
+      over: {
+        id: "s1",
+        rect: { top: 60, left: 0, width: 100, height: 40, bottom: 100, right: 100 },
+      },
+    });
+    expect(container.querySelector('[data-drop-indicator="before"]')).not.toBeNull();
+    expect(container.querySelector('[data-drop-target="true"]')).not.toBeNull();
+
+    fireDnd("onDragEnd", { active: { id: "s2" }, over: { id: "s1" } });
+    await vi.waitFor(() => expect(data.updateServer).toHaveBeenCalledTimes(1));
+    expect(data.updateServer).toHaveBeenCalledWith({ id: "s2", updates: { groupId: "g2" } });
+    await vi.waitFor(() => expect(data.reorderServers).toHaveBeenCalledTimes(1));
+    const next = data.reorderServers.mock.calls[0]?.[0];
+    expect(next?.map((item) => item.id)).toEqual(["s2", "s1"]);
+    expect(next?.find((item) => item.id === "s2")?.groupId).toBe("g2");
+  });
+
+  it("updates the insertion edge while moving inside the same target card", () => {
+    data.servers = [server, ungroupedServer];
+    const { container } = mount();
+
+    fireDnd("onDragStart", { active: { id: "s1" } });
+    fireDnd("onDragOver", {
+      active: {
+        id: "s1",
+        rect: { current: { translated: { top: 0, left: 0, width: 100, height: 40 } } },
+      },
+      over: {
+        id: "s2",
+        rect: { top: 60, left: 0, width: 100, height: 40, bottom: 100, right: 100 },
+      },
+    });
+    expect(container.querySelector('[data-drop-indicator="before"]')).not.toBeNull();
+
+    fireDnd("onDragMove", {
+      active: {
+        id: "s1",
+        rect: { current: { translated: { top: 90, left: 0, width: 100, height: 40 } } },
+      },
+      over: {
+        id: "s2",
+        rect: { top: 60, left: 0, width: 100, height: 40, bottom: 100, right: 100 },
+      },
+    });
+    expect(container.querySelector('[data-drop-indicator="after"]')).not.toBeNull();
+    expect(container.querySelector('[data-drop-indicator="before"]')).toBeNull();
+
+    fireDnd("onDragCancel", {});
   });
 
   it("reorders servers inside the same group without assigning a group", async () => {
@@ -439,6 +494,9 @@ describe("Servers page drag and drop handlers", () => {
     fireDnd("onDragOver", { active: { id: "s1" }, over: { id: "group:g1" } });
     expect(container.querySelector('[data-drop-target="true"]')).not.toBeNull();
     expect(container.textContent).toContain("松开以移动到“Ops”");
+    expect(container.querySelector('[data-testid="server-drag-overlay"]')?.textContent).toContain(
+      "松开以移动到“Ops”",
+    );
 
     fireDnd("onDragCancel", {});
     expect(container.querySelector('[data-drop-target="true"]')).toBeNull();
@@ -464,9 +522,13 @@ describe("Servers page drag and drop handlers", () => {
     });
     expect(container.querySelector('[data-testid="drop-indicator"]')).not.toBeNull();
     expect(container.querySelector('[data-drop-indicator="before"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="server-drag-overlay"]')?.textContent).toContain(
+      "松开调整位置",
+    );
 
     fireDnd("onDragCancel", {});
     expect(container.querySelector('[data-testid="drop-indicator"]')).toBeNull();
+    expect(container.querySelector('[data-testid="server-drag-overlay"]')).toBeNull();
   });
 
   it("reports an error toast when moving a server fails", async () => {
@@ -477,39 +539,6 @@ describe("Servers page drag and drop handlers", () => {
 
     fireDnd("onDragEnd", { active: { id: "s1" }, over: { id: "group:g1" } });
     await vi.waitFor(() => expect(mocks.toastError).toHaveBeenCalledWith("boom"));
-  });
-
-  it("reports an error toast when group reordering fails", async () => {
-    data.groups = [group, secondGroup];
-    data.servers = [server];
-    data.reorderGroups.mockRejectedValueOnce(new Error("Unable to reorder groups"));
-    mount();
-
-    fireDnd("onDragEnd", {
-      active: { id: "group-order:g1" },
-      over: { id: "group-order:g2" },
-    });
-    await vi.waitFor(() => expect(mocks.toastError).toHaveBeenCalledWith("无法调整分组顺序。"));
-  });
-
-  it("highlights another named group header while dragging a group over it", () => {
-    data.groups = [group, secondGroup];
-    data.servers = [server];
-    const { container } = mount();
-
-    fireDnd("onDragStart", { active: { id: "group-order:g1" } });
-    fireDnd("onDragOver", {
-      active: { id: "group-order:g1" },
-      over: { id: "group-order:g2" },
-    });
-    expect(
-      container.querySelector('[data-group-header="g2"]')?.getAttribute("data-group-drag-target"),
-    ).toBe("true");
-
-    fireDnd("onDragCancel", {});
-    expect(
-      container.querySelector('[data-group-header="g2"]')?.getAttribute("data-group-drag-target"),
-    ).toBeNull();
   });
 
   it("renders a non-interactive drag preview while dragging and removes it after cancel or drop", () => {

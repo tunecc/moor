@@ -12,12 +12,9 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useDroppable } from "@dnd-kit/core";
-import { useSortable } from "@dnd-kit/sortable";
-import { CSS } from "@dnd-kit/utilities";
 import {
   ChevronDown,
   ChevronRight,
-  GripVertical,
   Loader2,
   MoreHorizontal,
   Pencil,
@@ -28,8 +25,6 @@ import {
 import { cn, getErrorMessage } from "@/lib/utils";
 import { useTranslation } from "@/contexts/LocaleContext";
 import type { ServerGroup } from "@moor/types";
-
-export const GROUP_ORDER_PREFIX = "group-order:";
 
 interface ServerGroupSectionProps {
   id: string;
@@ -45,7 +40,6 @@ interface ServerGroupSectionProps {
   startAllDisabled?: boolean;
   stopAllDisabled?: boolean;
   isDropTarget?: boolean;
-  isGroupDragTarget?: boolean;
   children: ReactNode;
 }
 
@@ -75,18 +69,14 @@ function GroupDropArea({
       ref={setNodeRef}
       data-drop-target={active ? "true" : undefined}
       className={cn(
-        "rounded-lg transition-colors",
-        active ? "bg-cursor-orange/[0.04] ring-1 ring-cursor-orange/30" : "bg-transparent",
+        "rounded-lg transition-colors duration-150",
+        active ? "bg-cursor-orange/[0.05] ring-1 ring-cursor-orange/35" : "bg-transparent",
       )}
     >
-      {active && (
-        <div
-          role="status"
-          className="mb-1 flex items-center gap-2 rounded-md border border-cursor-orange/30 bg-cursor-orange/10 px-3 py-1.5 font-body text-xs text-cursor-dark"
-        >
-          {hint}
-        </div>
-      )}
+      {/* 仅保留屏幕阅读器提示，视觉提示显示在拖拽浮层上，避免悬停时插入横幅导致布局跳动。 */}
+      <span role="status" className="sr-only">
+        {active ? hint : null}
+      </span>
       {children}
     </div>
   );
@@ -106,7 +96,6 @@ export function ServerGroupSection({
   startAllDisabled = false,
   stopAllDisabled = false,
   isDropTarget = false,
-  isGroupDragTarget = false,
   children,
 }: ServerGroupSectionProps) {
   const { t, text } = useTranslation();
@@ -121,17 +110,6 @@ export function ServerGroupSection({
   const [stopAllBusy, setStopAllBusy] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
-
-  const {
-    attributes: groupAttributes,
-    listeners: groupListeners,
-    setNodeRef: setSortableRef,
-    transform: groupTransform,
-    transition: groupTransition,
-    isDragging: isGroupDragging,
-  } = useSortable({ id: `${GROUP_ORDER_PREFIX}${id}`, disabled: isUngrouped });
-
-  const dragGroupLabel = t("Drag to reorder {name}", { name });
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -215,17 +193,7 @@ export function ServerGroupSection({
   };
 
   return (
-    <section
-      ref={setSortableRef}
-      style={{
-        transform: CSS.Transform.toString(groupTransform),
-        transition: groupTransition,
-        zIndex: isGroupDragging ? 10 : undefined,
-      }}
-      className={cn("space-y-2", isGroupDragging && "relative opacity-70")}
-      data-group-id={id}
-      data-group-dragging={isGroupDragging ? "true" : undefined}
-    >
+    <section className="space-y-2" data-group-id={id}>
       <GroupDropArea
         droppableId={`group:${id}`}
         highlighted={isDropTarget}
@@ -233,25 +201,8 @@ export function ServerGroupSection({
       >
         <div
           data-group-header={id}
-          data-group-drag-target={isGroupDragTarget ? "true" : undefined}
-          className={cn(
-            "flex items-center gap-1.5 rounded-lg border border-[var(--fg-08)] bg-surface-200/40 px-2 py-2 select-none",
-            isGroupDragTarget && "border-cursor-orange/40 ring-1 ring-cursor-orange/30",
-          )}
+          className="flex items-center gap-1.5 rounded-lg border border-[var(--fg-08)] bg-surface-200/40 px-2 py-2 select-none"
         >
-          {!isUngrouped && (
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-8 w-8 shrink-0 cursor-grab text-[var(--fg-35)] hover:text-cursor-dark active:cursor-grabbing"
-              title={dragGroupLabel}
-              aria-label={dragGroupLabel}
-              {...groupAttributes}
-              {...groupListeners}
-            >
-              <GripVertical className="h-4 w-4" />
-            </Button>
-          )}
           <div
             role="button"
             tabIndex={0}

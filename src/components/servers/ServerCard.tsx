@@ -1,7 +1,7 @@
 import { HealthBadge } from "./ServerHealth";
 import type { ServerHealth } from "@moor/types";
 import { useTranslation } from "@/contexts/LocaleContext";
-import { useState, type KeyboardEvent, type ReactNode } from "react";
+import { useState, type KeyboardEvent } from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/shared/StatusBadge";
@@ -53,7 +53,6 @@ interface ServerCardProps {
   health?: ServerHealth;
   action?: ServerAction;
   variant?: "full" | "compact";
-  dragHandle?: ReactNode;
   isSorting?: boolean;
   onStart: (id: string) => Promise<void>;
   onStop: (id: string) => Promise<void>;
@@ -370,7 +369,6 @@ export function ServerCard({
   health,
   action,
   variant = "full",
-  dragHandle,
   isSorting,
   onStart,
   onStop,
@@ -449,11 +447,6 @@ export function ServerCard({
         <div>
           <div className={cn("flex items-center justify-between", isCompact ? "gap-2" : "gap-3")}>
             <div className={cn("flex items-center min-w-0 flex-1", isCompact ? "gap-2" : "gap-3")}>
-              {dragHandle && (
-                <span onClick={(e) => e.stopPropagation()} className="shrink-0">
-                  {dragHandle}
-                </span>
-              )}
               <ServerAvatar isRunning={isRunning} isError={isError} compact={isCompact} />
               <ServerIdentity
                 server={server}

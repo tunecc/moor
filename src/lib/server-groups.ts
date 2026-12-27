@@ -166,3 +166,49 @@ export function getReorderedPartitionServers(
   if (!pushed) result.push(...reordered);
   return result;
 }
+
+export type DropEdge = "before" | "after";
+
+export interface ServerDropTarget {
+  serverId: string;
+  edge: DropEdge;
+}
+
+/**
+ * 将 active 服务器移动到目标分组，并精确插入到 over 服务器的 before/after 位置。
+ * over 为空时追加到目标分组末尾。若分组和顺序都未变化，返回原数组引用。
+ */
+export function getMovedServerOrder(
+  allServers: Server[],
+  activeId: string,
+  targetGroupId: string | null,
+  over: ServerDropTarget | null,
+): Server[] {
+  const active = allServers.find((server) => server.id === activeId);
+  if (!active) return allServers;
+  const groupChanged = (active.groupId ?? null) !== targetGroupId;
+  const movedServer = groupChanged ? { ...active, groupId: targetGroupId } : active;
+  const withoutActive = allServers.filter((server) => server.id !== activeId);
+
+  let insertIndex: number;
+  if (over && over.serverId !== activeId) {
+    const overIndex = withoutActive.findIndex((server) => server.id === over.serverId);
+    if (overIndex < 0) return allServers;
+    insertIndex = overIndex + (over.edge === "after" ? 1 : 0);
+  } else {
+    let lastTargetIndex = -1;
+    withoutActive.forEach((server, index) => {
+      if ((server.groupId ?? null) === targetGroupId) lastTargetIndex = index;
+    });
+    insertIndex = lastTargetIndex < 0 ? withoutActive.length : lastTargetIndex + 1;
+  }
+
+  const next = [
+    ...withoutActive.slice(0, insertIndex),
+    movedServer,
+    ...withoutActive.slice(insertIndex),
+  ];
+  const unchanged =
+    !groupChanged && next.every((server, index) => server.id === allServers[index]?.id);
+  return unchanged ? allServers : next;
+}

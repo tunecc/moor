@@ -51,8 +51,8 @@ export function useConfigImport() {
   }, []);
 
   const resetForOpen = useCallback(() => {
-    sourceTabRef.current = "scan";
-    setSourceTabState("scan");
+    sourceTabRef.current = "json";
+    setSourceTabState("json");
     resetSourcePreview();
   }, [resetSourcePreview]);
 

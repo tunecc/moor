@@ -88,15 +88,11 @@ function LocationProbe() {
 }
 
 interface MountOptions {
-  withDragHandle?: boolean;
   onRemove?: (id: string) => Promise<void>;
   locale?: "en" | "zh-CN";
 }
 
-function mountCard(
-  server: Server,
-  { withDragHandle = false, onRemove = noop, locale = "en" }: MountOptions = {},
-) {
+function mountCard(server: Server, { onRemove = noop, locale = "en" }: MountOptions = {}) {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -110,19 +106,7 @@ function mountCard(
               <Route path="/servers" element={<LocationProbe />} />
               <Route path="/servers/:id" element={<LocationProbe />} />
             </Routes>
-            <ServerCard
-              server={server}
-              onStart={noop}
-              onStop={noop}
-              onRemove={onRemove}
-              dragHandle={
-                withDragHandle ? (
-                  <button type="button" title={`Reorder ${server.name}`}>
-                    drag
-                  </button>
-                ) : undefined
-              }
-            />
+            <ServerCard server={server} onStart={noop} onStop={noop} onRemove={onRemove} />
           </LocaleContext.Provider>
         </MemoryRouter>
       </QueryClientProvider>,
@@ -301,12 +285,6 @@ describe("ServerCard click-to-details", () => {
     click(container.querySelector('[title="Remove server"]'));
     // 确认行已出现；此时点击卡片不应跳转
     click(container.querySelector('[role="link"]'));
-    expect(location()).toBe("/servers");
-  });
-
-  it("does not navigate when the drag handle is clicked", () => {
-    const { container, location, click } = mountCard(baseServer, { withDragHandle: true });
-    click(container.querySelector('[title="Reorder My Server"]'));
     expect(location()).toBe("/servers");
   });
 });

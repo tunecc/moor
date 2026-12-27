@@ -4,8 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { DndContext } from "@dnd-kit/core";
-import { SortableContext } from "@dnd-kit/sortable";
-import { GROUP_ORDER_PREFIX, ServerGroupSection } from "@/components/servers/ServerGroupSection";
+import { ServerGroupSection } from "@/components/servers/ServerGroupSection";
 import { LocaleContext } from "@/contexts/LocaleContext";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -21,7 +20,6 @@ interface MountOptions {
   startAllDisabled?: boolean;
   stopAllDisabled?: boolean;
   isDropTarget?: boolean;
-  isGroupDragTarget?: boolean;
   onRename?: (name: string) => Promise<void>;
   onDelete?: () => Promise<void>;
   locale?: "en" | "zh-CN";
@@ -56,26 +54,23 @@ function mount(options: MountOptions = {}) {
     root.render(
       <LocaleContext.Provider value={options.locale ?? "en"}>
         <DndContext>
-          <SortableContext items={[`${GROUP_ORDER_PREFIX}${id}`]}>
-            <ServerGroupSection
-              id={id}
-              name={options.name ?? (options.isUngrouped ? "Ungrouped" : "Dev")}
-              isUngrouped={options.isUngrouped ?? false}
-              count={options.count ?? 0}
-              collapsed={options.collapsed ?? false}
-              onToggleCollapse={onToggleCollapse}
-              onRename={onRename}
-              onDelete={onDelete}
-              onStartAll={onStartAll}
-              onStopAll={onStopAll}
-              startAllDisabled={options.startAllDisabled ?? false}
-              stopAllDisabled={options.stopAllDisabled ?? false}
-              isDropTarget={options.isDropTarget ?? false}
-              isGroupDragTarget={options.isGroupDragTarget ?? false}
-            >
-              <div data-testid="content">content</div>
-            </ServerGroupSection>
-          </SortableContext>
+          <ServerGroupSection
+            id={id}
+            name={options.name ?? (options.isUngrouped ? "Ungrouped" : "Dev")}
+            isUngrouped={options.isUngrouped ?? false}
+            count={options.count ?? 0}
+            collapsed={options.collapsed ?? false}
+            onToggleCollapse={onToggleCollapse}
+            onRename={onRename}
+            onDelete={onDelete}
+            onStartAll={onStartAll}
+            onStopAll={onStopAll}
+            startAllDisabled={options.startAllDisabled ?? false}
+            stopAllDisabled={options.stopAllDisabled ?? false}
+            isDropTarget={options.isDropTarget ?? false}
+          >
+            <div data-testid="content">content</div>
+          </ServerGroupSection>
         </DndContext>
       </LocaleContext.Provider>,
     );
@@ -133,17 +128,17 @@ function clickMenuItem(label: string) {
 const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
 
 describe("ServerGroupSection group actions", () => {
-  it("renders start all, stop all and a drag handle for a named group", () => {
+  it("renders start all, stop all and menu for a named group without a group drag handle", () => {
     const { container } = mount({ count: 2 });
     const start = getStartAllButton(container);
     expect(start).not.toBeNull();
     expect(start?.getAttribute("title")).toBe("Start all servers in Dev");
     expect(getStopAllButton(container)?.getAttribute("title")).toBe("Stop all servers in Dev");
-    expect(container.querySelector('button[aria-label="Drag to reorder Dev"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label^="Drag to reorder"]')).toBeNull();
     expect(container.querySelector('button[aria-label="More actions for Dev"]')).not.toBeNull();
   });
 
-  it("does not render group controls or drag handle for Ungrouped", () => {
+  it("does not render group controls or a drag handle for Ungrouped", () => {
     const { container } = mount({ isUngrouped: true, count: 2 });
     expect(getStartAllButton(container, "Ungrouped")).toBeNull();
     expect(getStopAllButton(container, "Ungrouped")).toBeNull();
@@ -205,9 +200,6 @@ describe("ServerGroupSection header row collapse", () => {
       getStartAllButton(container)?.click();
       getStopAllButton(container)?.click();
       container
-        .querySelector<HTMLButtonElement>('button[aria-label="Drag to reorder Dev"]')
-        ?.click();
-      container
         .querySelector<HTMLButtonElement>('button[aria-label="More actions for Dev"]')
         ?.click();
     });
@@ -249,17 +241,8 @@ describe("ServerGroupSection header row collapse", () => {
 describe("ServerGroupSection drag target feedback", () => {
   it("highlights the partition and shows a destination hint when it is a drop target", () => {
     const { container } = mount({ count: 2, isDropTarget: true });
-    const header = container.querySelector('[data-group-header="g1"]');
     expect(container.querySelector('[data-drop-target="true"]')).not.toBeNull();
-    expect(header?.getAttribute("data-group-drag-target")).toBeNull();
     expect(container.textContent).toContain("Release to move to “Dev”");
-  });
-
-  it("highlights the group header when it is the group reorder target", () => {
-    const { container } = mount({ count: 2, isGroupDragTarget: true });
-    expect(
-      container.querySelector('[data-group-header="g1"]')?.getAttribute("data-group-drag-target"),
-    ).toBe("true");
   });
 });
 
@@ -339,7 +322,7 @@ describe("ServerGroupSection locale", () => {
       container.querySelector('button[title="启动 Dev 中的全部服务器"]')?.getAttribute("title"),
     ).toBe("启动 Dev 中的全部服务器");
     expect(container.querySelector('button[title="停止 Dev 中的全部服务器"]')).not.toBeNull();
-    expect(container.querySelector('button[aria-label="拖动排序 Dev"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label^="拖动排序"]')).toBeNull();
     expect(container.querySelector('button[aria-label="更多操作 Dev"]')).not.toBeNull();
     expect(container.querySelector('[role="checkbox"]')).toBeNull();
     expect(container.textContent).not.toContain("Start all servers");

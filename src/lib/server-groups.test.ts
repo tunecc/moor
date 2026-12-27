@@ -3,6 +3,7 @@ import {
   ALL_SERVERS_FILTER,
   filterPartitionsByGroup,
   getGroupFilterOptions,
+  getMovedServerOrder,
   getReorderedGroups,
   getReorderedPartitionServers,
   getStartableServerIds,
@@ -214,5 +215,56 @@ describe("getReorderedPartitionServers", () => {
     expect(getReorderedPartitionServers(allServers, "g1", "a", "a")).toBe(allServers);
     expect(getReorderedPartitionServers(allServers, "g1", "a", null)).toBe(allServers);
     expect(getReorderedPartitionServers(allServers, "g1", "a", "b")).toBe(allServers);
+  });
+});
+
+describe("getMovedServerOrder", () => {
+  it("inserts a server before or after the hovered server within the same group", () => {
+    const allServers = [makeServer("a", "g1"), makeServer("b", "g1"), makeServer("c", "g1")];
+    expect(
+      getMovedServerOrder(allServers, "c", "g1", { serverId: "a", edge: "before" }).map(
+        (s) => s.id,
+      ),
+    ).toEqual(["c", "a", "b"]);
+    expect(
+      getMovedServerOrder(allServers, "a", "g1", { serverId: "b", edge: "after" }).map((s) => s.id),
+    ).toEqual(["b", "a", "c"]);
+    expect(
+      getMovedServerOrder(allServers, "c", "g1", { serverId: "b", edge: "after" }).map((s) => s.id),
+    ).toEqual(["a", "b", "c"]);
+  });
+
+  it("moves across groups and inserts at the exact edge while keeping other groups' order", () => {
+    const allServers = [
+      makeServer("a", "g1"),
+      makeServer("b", "g2"),
+      makeServer("c", "g1"),
+      makeServer("d", "g2"),
+    ];
+    const next = getMovedServerOrder(allServers, "c", "g2", { serverId: "b", edge: "before" });
+    expect(next.map((s) => s.id)).toEqual(["a", "c", "b", "d"]);
+    expect(next.find((s) => s.id === "c")?.groupId).toBe("g2");
+    expect(
+      getMovedServerOrder(allServers, "a", "g2", { serverId: "d", edge: "after" }).map((s) => s.id),
+    ).toEqual(["b", "c", "d", "a"]);
+  });
+
+  it("appends to the end of the target group when dropped on the group area", () => {
+    const allServers = [
+      makeServer("a", "g1"),
+      makeServer("b", "g2"),
+      makeServer("c", "g1"),
+      makeServer("d", "g2"),
+    ];
+    const next = getMovedServerOrder(allServers, "a", "g2", null);
+    expect(next.map((s) => s.id)).toEqual(["b", "c", "d", "a"]);
+    expect(next.find((s) => s.id === "a")?.groupId).toBe("g2");
+  });
+
+  it("returns the same array for a no-op reorder", () => {
+    const allServers = [makeServer("a", "g1"), makeServer("b", "g1")];
+    expect(getMovedServerOrder(allServers, "a", "g1", { serverId: "b", edge: "before" })).toBe(
+      allServers,
+    );
   });
 });

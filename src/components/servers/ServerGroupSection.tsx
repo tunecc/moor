@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import {
   AlertDialog,
@@ -29,7 +28,6 @@ import {
 import { cn, getErrorMessage } from "@/lib/utils";
 import { useTranslation } from "@/contexts/LocaleContext";
 import type { ServerGroup } from "@moor/types";
-import type { SelectionState } from "@/lib/server-groups";
 
 export const GROUP_ORDER_PREFIX = "group-order:";
 
@@ -46,9 +44,6 @@ interface ServerGroupSectionProps {
   onStopAll?: () => Promise<void> | void;
   startAllDisabled?: boolean;
   stopAllDisabled?: boolean;
-  selectionState?: SelectionState;
-  selectionDisabled?: boolean;
-  onToggleSelectAll?: (selected: boolean) => void;
   isDropTarget?: boolean;
   isGroupDragTarget?: boolean;
   children: ReactNode;
@@ -110,9 +105,6 @@ export function ServerGroupSection({
   onStopAll,
   startAllDisabled = false,
   stopAllDisabled = false,
-  selectionState = "none",
-  selectionDisabled = false,
-  onToggleSelectAll,
   isDropTarget = false,
   isGroupDragTarget = false,
   children,
@@ -222,9 +214,6 @@ export function ServerGroupSection({
     }
   };
 
-  const selectAllChecked =
-    selectionState === "all" ? true : selectionState === "some" ? "indeterminate" : false;
-
   return (
     <section
       ref={setSortableRef}
@@ -263,18 +252,6 @@ export function ServerGroupSection({
               <GripVertical className="h-4 w-4" />
             </Button>
           )}
-          <span
-            className="flex shrink-0 items-center"
-            onClick={(event) => event.stopPropagation()}
-            onKeyDown={(event) => event.stopPropagation()}
-          >
-            <Checkbox
-              checked={selectAllChecked}
-              disabled={selectionDisabled}
-              onCheckedChange={(checked) => onToggleSelectAll?.(checked === true)}
-              aria-label={t("Select all servers in {name}", { name })}
-            />
-          </span>
           <div
             role="button"
             tabIndex={0}

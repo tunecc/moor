@@ -14,8 +14,6 @@ interface ServerGridViewProps {
   serverActions: Record<string, ServerAction | undefined>;
   /** 运行中服务器的健康快照。紧凑卡片不显示健康徽章,保留它与列表视图相同的入参。 */
   healthFor?: (server: Server) => ServerHealth | undefined;
-  selectedIds?: ReadonlySet<string>;
-  onSelectedChange?: (id: string, selected: boolean) => void;
   dropIndicator?: DropIndicator | null;
   onStart: (id: string) => Promise<void>;
   onStop: (id: string) => Promise<void>;
@@ -26,8 +24,6 @@ function SortableGridServerCard({
   server,
   health,
   action,
-  selected,
-  onSelectedChange,
   indicator,
   onStart,
   onStop,
@@ -36,8 +32,6 @@ function SortableGridServerCard({
   server: Server;
   health?: ServerHealth;
   action: ServerAction | undefined;
-  selected: boolean;
-  onSelectedChange?: (id: string, selected: boolean) => void;
   indicator?: "before" | "after" | null;
   onStart: (id: string) => Promise<void>;
   onStop: (id: string) => Promise<void>;
@@ -81,8 +75,6 @@ function SortableGridServerCard({
         health={health}
         action={action}
         variant="compact"
-        selected={selected}
-        onSelectedChange={(checked) => onSelectedChange?.(server.id, checked)}
         isSorting={isDragging}
         dragHandle={
           <Button
@@ -109,8 +101,6 @@ export function ServerGridView({
   servers,
   serverActions,
   healthFor,
-  selectedIds,
-  onSelectedChange,
   dropIndicator,
   onStart,
   onStop,
@@ -132,8 +122,6 @@ export function ServerGridView({
             server={server}
             health={healthFor?.(server)}
             action={serverActions[server.id]}
-            selected={selectedIds?.has(server.id) ?? false}
-            onSelectedChange={onSelectedChange}
             indicator={dropIndicator?.serverId === server.id ? dropIndicator.edge : null}
             onStart={onStart}
             onStop={onStop}

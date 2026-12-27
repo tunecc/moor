@@ -87,8 +87,13 @@ vi.mock("@/hooks/useConfigImport", () => ({
 vi.mock("@/hooks/useServerViewPreferences", () => ({
   useServerViewPreferences: () => ({ viewMode: "list", setViewMode: () => undefined }),
 }));
-vi.mock("./servers/ConfigImportPanel", () => ({ ConfigImportPanel: () => null }));
-vi.mock("./servers/AddServerForm", () => ({ AddServerForm: () => null }));
+const panel = vi.hoisted(() => ({ open: false }));
+vi.mock("./servers/AddServerPanel", () => ({
+  AddServerPanel: ({ open }: { open: boolean }) => {
+    panel.open = open;
+    return open ? <div data-testid="add-server-panel-stub" /> : null;
+  },
+}));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -137,6 +142,7 @@ beforeEach(() => {
   data.removeServer.mockReset().mockResolvedValue(undefined);
   data.reorderServers.mockReset().mockResolvedValue(undefined);
   dnd.current = null;
+  panel.open = false;
 });
 
 afterEach(() => {
@@ -193,32 +199,41 @@ function filterChip(container: HTMLElement, name: string) {
   );
 }
 
-function selectServer(container: HTMLElement, name: string) {
-  const checkbox = container.querySelector<HTMLElement>(
-    `[role="checkbox"][aria-label="选择 ${name}"]`,
-  );
-  expect(checkbox).not.toBeNull();
-  act(() => {
-    checkbox?.click();
-  });
-}
-
-function bulkBar(container: HTMLElement) {
-  return container.querySelector<HTMLElement>('[data-testid="bulk-action-bar"]');
-}
-
 describe("Servers page locale", () => {
-  it("labels the page and its actions in the interface language with a single import entry", () => {
+  it("labels the page actions without refresh or standalone import buttons", () => {
     data.servers = [server];
     const { container, button } = mount();
     expect(container.textContent).toContain("未分组");
     expect(container.querySelector('[role="button"][aria-label="折叠未分组"]')).not.toBeNull();
-    for (const label of ["新建分组", "管理分组", "添加服务器", "刷新", "导入"]) {
+    for (const label of ["新建分组", "管理分组", "添加服务器"]) {
       expect(button(label), label).toBeDefined();
     }
+    expect(button("刷新")).toBeUndefined();
+    expect(button("导入")).toBeUndefined();
     expect(button("导入 JSON")).toBeUndefined();
     expect(button("扫描配置")).toBeUndefined();
     expect(container.textContent).not.toContain("Add Group");
+
+    act(() => {
+      button("添加服务器")?.click();
+    });
+    expect(panel.open).toBe(true);
+    expect(container.querySelector('[data-testid="add-server-panel-stub"]')).not.toBeNull();
+  });
+
+  it("opens the unified add panel from the empty state and renders no selection controls", () => {
+    data.servers = [];
+    const { container } = mount();
+    expect(container.querySelector('[role="checkbox"]')).toBeNull();
+    expect(container.querySelector('[data-testid="bulk-action-bar"]')).toBeNull();
+    const emptyCta = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (candidate) => candidate.textContent?.includes("添加第一个服务器"),
+    );
+    expect(emptyCta).toBeDefined();
+    act(() => {
+      emptyCta?.click();
+    });
+    expect(panel.open).toBe(true);
   });
 
   it("creates a group through the naming dialog", async () => {
@@ -347,161 +362,6 @@ describe("Servers page group filter bar", () => {
     });
     expect(container.textContent).toContain("Other");
     expect(container.textContent).toContain("Tavily");
-  });
-});
-
-describe("Servers page selection and bulk actions", () => {
-  it("shows a bulk action bar with count-aware button states after selecting a server", () => {
-    data.servers = [server];
-    const { container, button } = mount();
-    expect(bulkBar(container)).toBeNull();
-
-    selectServer(container, "Tavily");
-    expect(bulkBar(container)?.textContent).toContain("已选择 1 台服务器");
-    expect(button("移动到分组")?.disabled).toBe(false);
-    expect(button("启动")?.disabled).toBe(false);
-    expect(button("停止")?.disabled).toBe(true);
-
-    act(() => {
-      button("取消选择")?.click();
-    });
-    expect(bulkBar(container)).toBeNull();
-  });
-
-  it("moves selected servers to a group through the existing update API and clears selection", async () => {
-    data.groups = [group];
-    data.servers = [server];
-    const { container, button } = mount();
-    selectServer(container, "Tavily");
-
-    act(() => {
-      button("移动到分组")?.click();
-    });
-    const menuItem = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
-      (candidate) => candidate.textContent?.trim() === "Ops",
-    );
-    await act(async () => {
-      menuItem?.click();
-    });
-
-    expect(data.updateServer).toHaveBeenCalledTimes(1);
-    expect(data.updateServer).toHaveBeenCalledWith({ id: "s1", updates: { groupId: "g1" } });
-    expect(mocks.toastSuccess).toHaveBeenCalledWith("已将 1 台服务器移动到“Ops”");
-    expect(bulkBar(container)).toBeNull();
-  });
-
-  it("skips servers already in the destination group", async () => {
-    data.groups = [group];
-    data.servers = [{ ...server, groupId: "g1" }];
-    const { container, button } = mount();
-    selectServer(container, "Tavily");
-
-    act(() => {
-      button("移动到分组")?.click();
-    });
-    const menuItem = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
-      (candidate) => candidate.textContent?.trim() === "Ops",
-    );
-    await act(async () => {
-      menuItem?.click();
-    });
-    expect(data.updateServer).not.toHaveBeenCalled();
-    expect(bulkBar(container)).toBeNull();
-  });
-
-  it("keeps the selection and reports an error toast when a bulk move fails", async () => {
-    data.groups = [group];
-    data.servers = [server];
-    data.updateServer.mockRejectedValueOnce(new Error("boom"));
-    const { button, container } = mount();
-    selectServer(container, "Tavily");
-
-    act(() => {
-      button("移动到分组")?.click();
-    });
-    const menuItem = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
-      (candidate) => candidate.textContent?.trim() === "Ops",
-    );
-    await act(async () => {
-      menuItem?.click();
-    });
-
-    expect(mocks.toastError).toHaveBeenCalledWith("boom");
-    expect(bulkBar(container)?.textContent).toContain("已选择 1 台服务器");
-  });
-
-  it("starts only startable selected servers and stops only stoppable ones", async () => {
-    data.servers = [server, ungroupedServer];
-    const { container, button } = mount();
-    selectServer(container, "Tavily");
-    selectServer(container, "Other");
-    expect(bulkBar(container)?.textContent).toContain("已选择 2 台服务器");
-
-    await act(async () => {
-      button("启动")?.click();
-    });
-    expect(data.startServer).toHaveBeenCalledTimes(1);
-    expect(data.startServer).toHaveBeenCalledWith("s1");
-
-    await act(async () => {
-      button("停止")?.click();
-    });
-    expect(data.stopServer).toHaveBeenCalledTimes(1);
-    expect(data.stopServer).toHaveBeenCalledWith("s2");
-    expect(bulkBar(container)?.textContent).toContain("已选择 2 台服务器");
-  });
-
-  it("deletes selected servers after a single confirmation dialog", async () => {
-    data.servers = [server, ungroupedServer];
-    const { container } = mount();
-    selectServer(container, "Tavily");
-    selectServer(container, "Other");
-
-    const bulkDelete = [...bulkBar(container)!.querySelectorAll<HTMLButtonElement>("button")].find(
-      (candidate) => candidate.textContent?.trim() === "删除",
-    );
-    act(() => {
-      bulkDelete?.click();
-    });
-    expect(document.body.textContent).toContain("删除 2 台服务器？");
-    const dialog = document.body.querySelector('[role="alertdialog"]') as HTMLElement;
-    const confirm = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find(
-      (candidate) => candidate.textContent?.trim() === "删除",
-    );
-    await act(async () => {
-      confirm?.click();
-    });
-    expect(data.removeServer).toHaveBeenCalledTimes(2);
-    expect(data.removeServer).toHaveBeenCalledWith("s1");
-    expect(data.removeServer).toHaveBeenCalledWith("s2");
-    expect(mocks.toastSuccess).toHaveBeenCalledWith("已删除 2 台服务器。");
-  });
-
-  it("keeps failed servers selected when bulk delete partially fails", async () => {
-    data.servers = [server, ungroupedServer];
-    data.removeServer.mockImplementation(async (id: unknown) => {
-      if (id === "s2") throw new Error("Unable to remove server");
-      return undefined;
-    });
-    const { container } = mount();
-    selectServer(container, "Tavily");
-    selectServer(container, "Other");
-
-    const bulkDelete = [...bulkBar(container)!.querySelectorAll<HTMLButtonElement>("button")].find(
-      (candidate) => candidate.textContent?.trim() === "删除",
-    );
-    act(() => {
-      bulkDelete?.click();
-    });
-    const dialog = document.body.querySelector('[role="alertdialog"]') as HTMLElement;
-    const confirm = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find(
-      (candidate) => candidate.textContent?.trim() === "删除",
-    );
-    await act(async () => {
-      confirm?.click();
-    });
-    expect(mocks.toastError).toHaveBeenCalledWith("无法移除服务器。");
-    expect(bulkBar(container)?.textContent).toContain("已选择 1 台服务器");
   });
 });
 

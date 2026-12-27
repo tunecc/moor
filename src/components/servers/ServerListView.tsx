@@ -19,8 +19,6 @@ interface ServerListViewProps {
   serverActions: Record<string, ServerAction | undefined>;
   /** 运行中服务器的健康快照;未运行或没有快照时为 undefined。 */
   healthFor?: (server: Server) => ServerHealth | undefined;
-  selectedIds?: ReadonlySet<string>;
-  onSelectedChange?: (id: string, selected: boolean) => void;
   dropIndicator?: DropIndicator | null;
   onStart: (id: string) => Promise<void>;
   onStop: (id: string) => Promise<void>;
@@ -31,8 +29,6 @@ function SortableServerCard({
   server,
   health,
   action,
-  selected,
-  onSelectedChange,
   indicator,
   onStart,
   onStop,
@@ -41,8 +37,6 @@ function SortableServerCard({
   server: Server;
   health?: ServerHealth;
   action: ServerAction | undefined;
-  selected: boolean;
-  onSelectedChange?: (id: string, selected: boolean) => void;
   indicator?: "before" | "after" | null;
   onStart: (id: string) => Promise<void>;
   onStop: (id: string) => Promise<void>;
@@ -85,8 +79,6 @@ function SortableServerCard({
         server={server}
         health={health}
         action={action}
-        selected={selected}
-        onSelectedChange={(checked) => onSelectedChange?.(server.id, checked)}
         isSorting={isDragging}
         dragHandle={
           <Button
@@ -113,8 +105,6 @@ export function ServerListView({
   servers,
   serverActions,
   healthFor,
-  selectedIds,
-  onSelectedChange,
   dropIndicator,
   onStart,
   onStop,
@@ -129,8 +119,6 @@ export function ServerListView({
             server={server}
             health={healthFor?.(server)}
             action={serverActions[server.id]}
-            selected={selectedIds?.has(server.id) ?? false}
-            onSelectedChange={onSelectedChange}
             indicator={dropIndicator?.serverId === server.id ? dropIndicator.edge : null}
             onStart={onStart}
             onStop={onStop}

@@ -5,7 +5,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { LocaleContext } from "@/contexts/LocaleContext";
-import { ConfigImportPanel } from "@/pages/servers/ConfigImportPanel";
+import { AddServerPanel } from "@/pages/servers/AddServerPanel";
 import { useConfigImport } from "@/hooks/useConfigImport";
 import type { ImportPreview } from "@moor/types";
 
@@ -85,22 +85,30 @@ const mounted: Array<{ root: ReturnType<typeof createRoot>; container: HTMLDivEl
 function TestHost({
   open,
   onClose,
+  onAddManual,
   locale,
 }: {
   open: boolean;
   onClose: () => void;
+  onAddManual: (config: never) => Promise<void>;
   locale: "en" | "zh-CN";
 }) {
   const state = useConfigImport();
   return (
     <LocaleContext.Provider value={locale}>
-      <ConfigImportPanel state={state} open={open} onClose={onClose} />
+      <AddServerPanel
+        state={state}
+        open={open}
+        onClose={onClose}
+        onAddManual={onAddManual as never}
+      />
     </LocaleContext.Provider>
   );
 }
 
 function mount(open = true, locale: "en" | "zh-CN" = "en") {
   const onClose = vi.fn();
+  const onAddManual = vi.fn(async () => undefined);
   const client = new QueryClient();
   const container = document.createElement("div");
   document.body.appendChild(container);
@@ -109,7 +117,12 @@ function mount(open = true, locale: "en" | "zh-CN" = "en") {
     act(() => {
       root.render(
         <QueryClientProvider client={client}>
-          <TestHost open={nextOpen} onClose={onClose} locale={locale} />
+          <TestHost
+            open={nextOpen}
+            onClose={onClose}
+            onAddManual={onAddManual as never}
+            locale={locale}
+          />
         </QueryClientProvider>,
       );
     });
@@ -117,7 +130,7 @@ function mount(open = true, locale: "en" | "zh-CN" = "en") {
   render(open);
   mounted.push({ root, container });
   const rerenderOpen = (nextOpen: boolean) => render(nextOpen);
-  return { container, onClose, rerenderOpen };
+  return { container, onClose, onAddManual, rerenderOpen };
 }
 
 beforeEach(() => {
@@ -175,7 +188,7 @@ function dropFiles(target: HTMLElement, files: File[]) {
   return dispatch;
 }
 
-describe("ConfigImportPanel drawer", () => {
+describe("AddServerPanel drawer", () => {
   it("does not render or scan while closed, and scans once per open with a single dialog", async () => {
     const closed = mount(false);
     expect(closed.container.querySelector('[role="dialog"]')).toBeNull();
@@ -186,7 +199,7 @@ describe("ConfigImportPanel drawer", () => {
     expect(mocks.post).toHaveBeenCalledWith("/api/import/scan", {});
     const dialog = closed.container.querySelector('[role="dialog"]');
     expect(dialog?.getAttribute("aria-modal")).toBe("true");
-    expect(dialog?.textContent).toContain("Import Servers");
+    expect(dialog?.textContent).toContain("Add Server");
 
     closed.rerenderOpen(false);
     closed.rerenderOpen(true);
@@ -202,7 +215,9 @@ describe("ConfigImportPanel drawer", () => {
     });
     expect(onClose).toHaveBeenCalledTimes(1);
 
-    const backdrop = container.querySelector<HTMLElement>('[data-testid="import-drawer-backdrop"]');
+    const backdrop = container.querySelector<HTMLElement>(
+      '[data-testid="add-server-panel-backdrop"]',
+    );
     act(() => {
       backdrop?.click();
     });
@@ -446,7 +461,7 @@ describe("ConfigImportPanel drawer", () => {
   it("drag-and-drop JSON file: shows overlay, loads content into JSON tab and parses; rejects invalid drops", async () => {
     const { container } = mount();
     await vi.waitFor(() => expect(container.textContent).toContain("Alpha"));
-    const dialog = container.querySelector<HTMLElement>('[data-testid="import-drawer"]')!;
+    const dialog = container.querySelector<HTMLElement>('[data-testid="add-server-panel"]')!;
     const jsonFile = {
       name: "config.json",
       text: async () => '{"mcpServers": {"Dropped": {"url": "https://d"}}}',
@@ -507,7 +522,7 @@ describe("ConfigImportPanel drawer", () => {
   it("hides the file drop overlay on drag leave and drag cancel", async () => {
     const { container } = mount();
     await vi.waitFor(() => expect(container.textContent).toContain("Alpha"));
-    const dialog = container.querySelector<HTMLElement>('[data-testid="import-drawer"]')!;
+    const dialog = container.querySelector<HTMLElement>('[data-testid="add-server-panel"]')!;
     const jsonFile = { name: "config.json", text: async () => "{}" } as unknown as File;
 
     dropFiles(dialog, [jsonFile]);
@@ -580,11 +595,125 @@ describe("ConfigImportPanel drawer", () => {
   it("localizes the drawer in Chinese", async () => {
     const { container } = mount(true, "zh-CN");
     await vi.waitFor(() => expect(container.textContent).toContain("Alpha"));
-    expect(container.textContent).toContain("导入服务器");
+    expect(container.textContent).toContain("添加服务器");
     expect(container.textContent).toContain("导入所选（2）");
     expect(container.textContent).toContain("本地已存在同名服务器。");
     expect(container.textContent).toContain("已跳过重复（1）");
     expect(tab(container, "扫描本机配置")).toBeDefined();
     expect(tab(container, "粘贴 JSON")).toBeDefined();
+    expect(tab(container, "导入 JSON")?.getAttribute("aria-selected")).toBe("true");
+    expect(tab(container, "手动添加")).toBeDefined();
+  });
+});
+
+describe("AddServerPanel mode tabs and manual add", () => {
+  it("defaults to Import JSON, preserves a manual draft across tabs and guards dirty close", async () => {
+    const { container, onClose, rerenderOpen } = mount();
+    await vi.waitFor(() => expect(mocks.post).toHaveBeenCalled());
+    expect(tab(container, "Import JSON")?.getAttribute("aria-selected")).toBe("true");
+    expect(tab(container, "Manual add")?.getAttribute("aria-selected")).toBe("false");
+
+    act(() => {
+      tab(container, "Manual add")?.click();
+    });
+    expect(tab(container, "Manual add")?.getAttribute("aria-selected")).toBe("true");
+    const nameInput = container.querySelector<HTMLInputElement>(
+      'input[placeholder="e.g., github"]',
+    );
+    expect(nameInput).not.toBeNull();
+    typeInto(nameInput!, "My Server");
+
+    act(() => {
+      tab(container, "Import JSON")?.click();
+    });
+    expect(tab(container, "Import JSON")?.getAttribute("aria-selected")).toBe("true");
+    act(() => {
+      tab(container, "Manual add")?.click();
+    });
+    expect(
+      container.querySelector<HTMLInputElement>('input[placeholder="e.g., github"]')?.value,
+    ).toBe("My Server");
+
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Close"]')?.click();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    const dialog = document.body.querySelector<HTMLElement>('[role="alertdialog"]');
+    expect(dialog?.textContent).toContain("Discard unsaved changes?");
+    const cancel = [...(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(
+      (candidate) => candidate.textContent?.trim() === "Cancel",
+    );
+    act(() => {
+      cancel?.click();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="add-server-panel"]')).not.toBeNull();
+
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Close"]')?.click();
+    });
+    const confirmDialog = document.body.querySelector<HTMLElement>('[role="alertdialog"]');
+    const discard = [...(confirmDialog?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(
+      (candidate) => candidate.textContent?.trim() === "Discard changes",
+    );
+    await act(async () => {
+      discard?.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    rerenderOpen(false);
+    rerenderOpen(true);
+    expect(tab(container, "Import JSON")?.getAttribute("aria-selected")).toBe("true");
+    act(() => {
+      tab(container, "Manual add")?.click();
+    });
+    expect(
+      container.querySelector<HTMLInputElement>('input[placeholder="e.g., github"]')?.value,
+    ).toBe("");
+  });
+
+  it("submits the manual form through onAddManual and closes the panel", async () => {
+    const { container, onClose, onAddManual } = mount();
+    await vi.waitFor(() => expect(mocks.post).toHaveBeenCalled());
+
+    act(() => {
+      tab(container, "Manual add")?.click();
+    });
+    const nameInput = container.querySelector<HTMLInputElement>(
+      'input[placeholder="e.g., github"]',
+    );
+    const commandInput = container.querySelector<HTMLInputElement>(
+      'input[placeholder="e.g., npx -y @modelcontextprotocol/server-github"]',
+    );
+    typeInto(nameInput!, "My Server");
+    typeInto(commandInput!, "node");
+
+    const submit = buttonByText(container, "Add Server");
+    expect(submit?.disabled).toBe(false);
+    await act(async () => {
+      submit?.click();
+    });
+
+    expect(onAddManual).toHaveBeenCalledTimes(1);
+    expect(onAddManual).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "My Server",
+        connectionType: "stdio",
+        command: "node",
+      }),
+    );
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not show the import drop overlay on the manual tab", async () => {
+    const { container } = mount();
+    await vi.waitFor(() => expect(mocks.post).toHaveBeenCalled());
+    act(() => {
+      tab(container, "Manual add")?.click();
+    });
+    const dialog = container.querySelector<HTMLElement>('[data-testid="add-server-panel"]')!;
+    const jsonFile = { name: "config.json", text: async () => "{}" } as unknown as File;
+    dropFiles(dialog, [jsonFile]);
+    expect(container.querySelector('[data-testid="file-drop-overlay"]')).toBeNull();
   });
 });

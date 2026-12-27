@@ -1,6 +1,6 @@
 import { useTranslation } from "@/contexts/LocaleContext";
-import { getErrorMessage } from "@/lib/utils";
-import { useMemo, useRef, useState } from "react";
+import { cn, getErrorMessage } from "@/lib/utils";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -44,7 +44,7 @@ function createInitialForm() {
   };
 }
 
-interface AddServerFormProps {
+export interface AddServerFormProps {
   onAdd: (config: {
     name: string;
     connectionType: "stdio" | "http";
@@ -56,9 +56,16 @@ interface AddServerFormProps {
     autoStart?: boolean;
   }) => Promise<void>;
   onClose: () => void;
+  embedded?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
-export function AddServerForm({ onAdd, onClose }: AddServerFormProps) {
+export function AddServerForm({
+  onAdd,
+  onClose,
+  embedded = false,
+  onDirtyChange,
+}: AddServerFormProps) {
   const { t } = useTranslation();
   const [form, setForm] = useState(createInitialForm);
   const [submitting, setSubmitting] = useState(false);
@@ -66,6 +73,12 @@ export function AddServerForm({ onAdd, onClose }: AddServerFormProps) {
   const [discardOpen, setDiscardOpen] = useState(false);
   const baselineRef = useRef(createInitialForm());
   const dirty = useMemo(() => JSON.stringify(form) !== JSON.stringify(baselineRef.current), [form]);
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
   const requestClose = () => {
     if (dirty) {
@@ -123,26 +136,34 @@ export function AddServerForm({ onAdd, onClose }: AddServerFormProps) {
   };
 
   return (
-    <Card className="animate-scale-in border-cursor-orange/20 shadow-[0_8px_30px_rgba(245,78,0,0.04)]">
+    <Card
+      className={cn(
+        embedded
+          ? "border-0 bg-transparent shadow-none"
+          : "animate-scale-in border-cursor-orange/20 shadow-[0_8px_30px_rgba(245,78,0,0.04)]",
+      )}
+    >
       <UnsavedChangesDialog
         open={discardOpen}
         onCancel={() => setDiscardOpen(false)}
         onConfirm={onClose}
       />
-      <CardHeader className="pb-3">
-        <div className="flex items-center justify-between">
-          <CardTitle className="text-base">{t("Add New Server")}</CardTitle>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="text-[var(--fg-65)] hover:text-cursor-dark hover:bg-[var(--fg-08)]"
-            onClick={requestClose}
-          >
-            <X className="h-5 w-5" />
-          </Button>
-        </div>
-      </CardHeader>
-      <CardContent className="space-y-4">
+      {!embedded && (
+        <CardHeader className="pb-3">
+          <div className="flex items-center justify-between">
+            <CardTitle className="text-base">{t("Add New Server")}</CardTitle>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="text-[var(--fg-65)] hover:text-cursor-dark hover:bg-[var(--fg-08)]"
+              onClick={requestClose}
+            >
+              <X className="h-5 w-5" />
+            </Button>
+          </div>
+        </CardHeader>
+      )}
+      <CardContent className={cn("space-y-4", embedded && "p-0")}>
         <div className="grid grid-cols-2 gap-4">
           <div className="space-y-1.5">
             <Label>{t("Name")}</Label>

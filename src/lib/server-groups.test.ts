@@ -1,9 +1,16 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  ALL_SERVERS_FILTER,
+  filterPartitionsByGroup,
+  getGroupFilterOptions,
   getReorderedGroups,
+  getReorderedPartitionServers,
+  getSelectedServers,
+  getSelectionState,
   getStartableServerIds,
   getStoppableServerIds,
   partitionServersByGroup,
+  pruneSelection,
 } from "@/lib/server-groups";
 import { UNGROUPED_ID } from "@/hooks/useServerGroups";
 import type { Server, ServerGroup } from "@moor/types";
@@ -126,5 +133,105 @@ describe("getReorderedGroups", () => {
   it("returns the same array when overId is null", () => {
     const groups = [makeGroup("g1", "A", 0)];
     expect(getReorderedGroups(groups, "g1", null)).toBe(groups);
+  });
+
+  it("returns the same array for the original position", () => {
+    const groups = [makeGroup("g1", "A", 0), makeGroup("g2", "B", 1)];
+    expect(getReorderedGroups(groups, "g1", "g1")).toBe(groups);
+  });
+});
+
+describe("pruneSelection and getSelectionState", () => {
+  it("drops ids of servers that no longer exist", () => {
+    const next = pruneSelection([makeServer("a"), makeServer("b")], new Set(["b", "gone"]));
+    expect([...next]).toEqual(["b"]);
+  });
+
+  it("reports none / some / all and returns selected servers", () => {
+    const servers = [makeServer("a"), makeServer("b")];
+    expect(getSelectionState(servers, new Set())).toBe("none");
+    expect(getSelectionState(servers, new Set(["a"]))).toBe("some");
+    expect(getSelectionState(servers, new Set(["a", "b"]))).toBe("all");
+    expect(getSelectionState([], new Set(["a"]))).toBe("none");
+    expect(getSelectedServers(servers, new Set(["b"])).map((s) => s.id)).toEqual(["b"]);
+  });
+});
+
+describe("getGroupFilterOptions and filterPartitionsByGroup", () => {
+  const labels = { all: "All", ungrouped: "Ungrouped" };
+
+  it("builds all / named / ungrouped chips with counts over filtered servers", () => {
+    const groups = [makeGroup("g1", "Dev", 0), makeGroup("g2", "Ops", 1)];
+    const allServers = [makeServer("a", "g1"), makeServer("b", null), makeServer("c", "g2")];
+    const filteredServers = [allServers[0]!, allServers[1]!];
+    const options = getGroupFilterOptions(filteredServers, allServers, groups, labels);
+    expect(options).toEqual([
+      { id: ALL_SERVERS_FILTER, name: "All", count: 2, isUngrouped: false },
+      { id: "g1", name: "Dev", count: 1, isUngrouped: false },
+      { id: "g2", name: "Ops", count: 0, isUngrouped: false },
+      { id: UNGROUPED_ID, name: "Ungrouped", count: 1, isUngrouped: true },
+    ]);
+  });
+
+  it("omits the ungrouped chip when no server is ungrouped and keeps zero count when search hides them", () => {
+    const groups = [makeGroup("g1", "Dev", 0)];
+    const noUngrouped = getGroupFilterOptions(
+      [makeServer("a", "g1")],
+      [makeServer("a", "g1")],
+      groups,
+      labels,
+    );
+    expect(noUngrouped.some((option) => option.isUngrouped)).toBe(false);
+
+    const hidden = getGroupFilterOptions(
+      [makeServer("a", "g1")],
+      [makeServer("a", "g1"), makeServer("b", null)],
+      groups,
+      labels,
+    );
+    expect(hidden.find((option) => option.isUngrouped)?.count).toBe(0);
+  });
+
+  it("filters partitions by the active group or returns all", () => {
+    const partitions = partitionServersByGroup(
+      [makeServer("a", "g1"), makeServer("b", null)],
+      [makeGroup("g1", "Dev", 0)],
+    );
+    expect(filterPartitionsByGroup(partitions, ALL_SERVERS_FILTER)).toBe(partitions);
+    expect(filterPartitionsByGroup(partitions, "g1").map((p) => p.id)).toEqual(["g1"]);
+    expect(filterPartitionsByGroup(partitions, UNGROUPED_ID).map((p) => p.id)).toEqual([
+      UNGROUPED_ID,
+    ]);
+    expect(filterPartitionsByGroup(partitions, "missing")).toEqual([]);
+  });
+});
+
+describe("getReorderedPartitionServers", () => {
+  it("reorders inside a partition while keeping servers outside untouched", () => {
+    const allServers = [
+      makeServer("a", "g1"),
+      makeServer("x", "g2"),
+      makeServer("b", "g1"),
+      makeServer("u", null),
+      makeServer("c", "g1"),
+    ];
+    const next = getReorderedPartitionServers(allServers, "g1", "c", "a");
+    expect(next.map((s) => s.id)).toEqual(["c", "a", "b", "x", "u"]);
+    // 分区外服务器的相对顺序不变
+    expect(next.filter((s) => s.groupId === "g2").map((s) => s.id)).toEqual(["x"]);
+    expect(next.filter((s) => !s.groupId).map((s) => s.id)).toEqual(["u"]);
+  });
+
+  it("reorders the ungrouped partition and distinguishes same-group vs cross-group", () => {
+    const allServers = [makeServer("u1", null), makeServer("u2", null), makeServer("g", "g1")];
+    const next = getReorderedPartitionServers(allServers, UNGROUPED_ID, "u1", "u2");
+    expect(next.map((s) => s.id)).toEqual(["u2", "u1", "g"]);
+  });
+
+  it("returns the original array for no-op or cross-partition calls", () => {
+    const allServers = [makeServer("a", "g1"), makeServer("b", "g2")];
+    expect(getReorderedPartitionServers(allServers, "g1", "a", "a")).toBe(allServers);
+    expect(getReorderedPartitionServers(allServers, "g1", "a", null)).toBe(allServers);
+    expect(getReorderedPartitionServers(allServers, "g1", "a", "b")).toBe(allServers);
   });
 });
